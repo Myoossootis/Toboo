@@ -251,18 +251,23 @@ def home(link, pan=None, tilt=None):
     return {"firmware": link.version, "axes": results, "final_state": "DISARMED", "shaft_position": "not measured", "power_cutoff": False}
 
 
-def nudge(link, delta, floor, ceiling=180):
+def nudge(link, delta, floor, ceiling=180, *, left=None, right=None):
     if link.version not in CALIBRATED_VERSIONS:
         raise RuntimeError("Micro-adjustment requires firmware 0.3.1 or 0.3.2.")
     status = link.status()
     if status["state"] != "DISARMED" or status["last"] == -1:
         raise RuntimeError("Run home first to establish both command references.")
     low, high = link.angle_limits
-    low = max(low, floor) if link.axis == "S2" else low
-    high = min(high, ceiling) if link.axis == "S2" else high
+    if link.axis == "S1":
+        if left is not None:
+            low = max(low, left)
+        if right is not None:
+            high = min(high, right)
+    elif link.axis == "S2":
+        low, high = max(low, floor), min(high, ceiling)
     goal = status["last"] + delta
-    if not low <= goal <= high:
-        raise ValueError(f"{link.axis} target {goal} is outside the current {low}–{high} degree range.")
+    if not low <= status["last"] <= high or not low <= goal <= high:
+        raise ValueError(f"{link.axis} step {status['last']} to {goal} is outside the current {low}–{high} degree range.")
     axis = link.axis
     sent = once(link, "move", goal, status=status)
     expected_frames = (status["frames"] + 1) & 0xFFFFFFFF
@@ -457,8 +462,8 @@ if __name__ == "__main__":
     parser.add_argument("--angle", type=int, metavar="DEGREES")
     parser.add_argument("--pan-home", type=int)
     parser.add_argument("--tilt-home", type=int)
-    parser.add_argument("--left", type=int, default=30)
-    parser.add_argument("--right", type=int, default=175)
+    parser.add_argument("--left", type=int)
+    parser.add_argument("--right", type=int)
     parser.add_argument("--bottom", type=int, default=35)
     parser.add_argument("--top", type=int, default=65)
     parser.add_argument("--delta", type=int, choices=(-1, 1))
@@ -467,6 +472,9 @@ if __name__ == "__main__":
     parser.add_argument("--execute", action="store_true", help="Required for any motion request")
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
+    if args.action in ("home", "pattern"):
+        args.left = 30 if args.left is None else args.left
+        args.right = 175 if args.right is None else args.right
     if args.action in ("center", "move", "home", "nudge", "sweep", "pattern", "reference") and not args.execute:
         parser.error("Motion requires --execute; check mechanical clearance and power wiring first")
     if args.action == "sweep" and args.axis is None:
@@ -498,7 +506,7 @@ if __name__ == "__main__":
         elif args.action == "inspect":
             report = inspect_axes(link)
         elif args.action == "nudge":
-            report = nudge(link, args.delta, args.tilt_floor, args.tilt_ceiling)
+            report = nudge(link, args.delta, args.tilt_floor, args.tilt_ceiling, left=args.left, right=args.right)
         elif args.action == "reference":
             report = reference(link)
         elif args.action == "sweep":

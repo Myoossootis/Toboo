@@ -30,6 +30,10 @@ public sealed partial class VoiceTests
     [InlineData("不要打开摄像头跟踪", "None")]
     [InlineData("「打开摄像头跟踪」", "None")]
     [InlineData("打开摄像头看看", "None")]
+    [InlineData("打开跟随？", "None")]
+    [InlineData("开启人脸跟踪?", "None")]
+    [InlineData("打开摄像机跟谁", "None")]
+    [InlineData("关闭摄像机跟谁？", "StopFollow")]
     public void LocalCommandsMatchWholeRequestsWithCommonVariants(string text, string expected) =>
         Assert.Equal(expected, VoiceCommands.Match(text).ToString());
 
@@ -341,11 +345,68 @@ public sealed partial class VoiceTests
         await voice.CloseWakeAsync();
     }
 
+    [AvaloniaFact]
+    public async Task CancelDuringCorrectionDiscardsTheCurrentTranscript()
+    {
+        var client = new TobooChatTests.FakeClient();
+        using var chat = Chat(client);
+        var wake = new WakeSpeech();
+        var cloud = new CloudSpeech();
+        var store = CloudOptions();
+        store.Save(0, true, true, correctWakeText: true);
+        using var voice = new VoiceViewModel(chat, new Speech(), recognitionStore: store, cloudSpeech: cloud, wakeSpeech: wake);
+        await chat.ConnectAsync();
+        await voice.InitializeAsync();
+        voice.ToggleWakeCommand.Execute(null);
+        await Until(() => wake.Waits.Count == 1);
+        wake.Waits[0].Result.SetResult("");
+        await Until(() => wake.Captures.Count == 1);
+        wake.Captures[0].Result.SetResult("这段话取消");
+        await Until(() => cloud.Corrections == 1);
+        await voice.CloseWakeAsync();
+        Assert.Empty(voice.OriginalTranscript);
+        Assert.Empty(voice.CorrectedTranscript);
+        Assert.Empty(chat.Draft);
+        Assert.Equal(0, client.Sends);
+    }
+
+    [AvaloniaFact]
+    public async Task WindowCloseStopsVisionWhileWaitingForMicrophoneRelease()
+    {
+        var wake = new WakeSpeech { HoldKeywordOnCancellation = true };
+        using var chat = Chat(new TobooChatTests.FakeClient());
+        using var voice = new VoiceViewModel(chat, new Speech(), recognitionStore: CloudOptions(), wakeSpeech: wake);
+        using var tracking = new MainViewModel(Path.Combine(Workspace(), "artifacts", "voice-close-test"));
+        var window = new MainWindow(tracking, chat, voice);
+        await voice.InitializeAsync();
+        window.Show();
+        var running = tracking.StartAsync();
+        try
+        {
+            await Until(() => voice.CanToggleWake && tracking.ProcessedFrames > 0);
+            voice.ToggleWakeCommand.Execute(null);
+            await Until(() => wake.Waits.Count == 1);
+            window.Close();
+            await Until(() => !tracking.IsRunning);
+            Assert.True(wake.Waits[0].Cancellation.IsCancellationRequested);
+            Assert.True(window.IsVisible);
+            wake.Waits[0].Result.SetResult("");
+            await Until(() => !window.IsVisible);
+        }
+        finally
+        {
+            wake.Waits.FirstOrDefault()?.Result.TrySetResult("");
+            await tracking.StopAsync();
+            await running;
+            window.Close();
+        }
+    }
+
     [AvaloniaTheory]
     [InlineData("今天心晴不错。", "今天心情不错。", "今天心情不错。", true)]
     [InlineData("今天心情不错。", "今天心情不错。", "今天心情不错。", true)]
     [InlineData("关闭摄像机跟水。", "关闭摄像机跟随。", "关闭摄像机跟随。", false)]
-    [InlineData("聊聊摄像机画质。", "打开摄像机跟随。", "打开摄像机跟随。", false)]
+    [InlineData("打开摄像机跟水", "打开摄像机跟随", "打开摄像机跟随", false)]
     [InlineData("关闭语音唤新。", "关闭语音唤醒。", "关闭语音唤醒。", false)]
     [InlineData("今天心晴不错。", null, "今天心晴不错。", true)]
     public async Task ContinuousCorrectionRoutesCommandsWithMatchingIntentAndSendsOrdinaryText(
@@ -383,13 +444,84 @@ public sealed partial class VoiceTests
             Assert.Equal(0, client.Sends);
             Assert.Empty(chat.Draft);
         }
-        Assert.Equal(original.Contains("跟水") ? 1 : 0, commands);
+        var correctedStop = original.StartsWith("关闭摄像机", StringComparison.Ordinal);
+        Assert.Equal(correctedStop ? 1 : 0, commands);
         Assert.Equal(!original.Contains("唤新"), voice.ShowWakeMeter);
         Assert.Equal(original, voice.OriginalTranscript);
         Assert.Equal(expected, voice.CorrectedTranscript);
         var feedback = sends ? correction is null ? "请求失败" : original == expected ? "模型保留原文" : "已校正文字"
-            : original.Contains("跟水") ? "stopped" : original.Contains("唤新") ? "已执行语音指令" : "请重新说一遍";
+            : correctedStop ? "stopped" : original.Contains("唤新") ? "已执行语音指令" : "请重新说一遍";
         Assert.Contains(feedback, voice.WakeCorrectionNotice);
+        await voice.CloseWakeAsync();
+    }
+
+    [AvaloniaTheory]
+    [InlineData("聊聊摄像机画质。", "打开摄像机跟随。")]
+    [InlineData("开始跟读", "开始跟随")]
+    [InlineData("停止跟读", "停止跟随")]
+    [InlineData("打开跟随吗？", "打开跟随")]
+    [InlineData("请提醒我三点出门", "请提醒我五点出门")]
+    [InlineData("今天吃饭", "我想睡觉")]
+    public async Task LargeOrSensitiveCorrectionPausesForReview(string original, string suggestion)
+    {
+        var client = new TobooChatTests.FakeClient();
+        using var chat = Chat(client);
+        var wake = new WakeSpeech();
+        var cloud = new CloudSpeech();
+        var store = CloudOptions();
+        store.Save(0, true, true, correctWakeText: true);
+        using var voice = new ViewModels.VoiceViewModel(chat, new Speech(), recognitionStore: store, cloudSpeech: cloud, wakeSpeech: wake);
+        var commands = 0;
+        voice.LocalCommandHandler = (_, _) => { commands++; return Task.FromResult<string?>(null); };
+        await chat.ConnectAsync(); await voice.InitializeAsync();
+        voice.ToggleWakeCommand.Execute(null);
+        await Until(() => wake.Waits.Count == 1);
+        wake.Waits[0].Result.SetResult("");
+        await Until(() => wake.Captures.Count == 1);
+        wake.Captures[0].Result.SetResult(original);
+        cloud.Correction.SetResult(suggestion);
+        await Until(() => chat.Draft.Length > 0 && !voice.IsListening);
+        Assert.Equal(original, chat.Draft);
+        Assert.Contains("核对", voice.WakeCorrectionNotice);
+        Assert.Equal(0, commands);
+        Assert.Equal(0, client.Sends);
+        Assert.Single(wake.Captures);
+        await voice.CloseWakeAsync();
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, true, false)]
+    public async Task WakeCorrectionRequiresCurrentConsentAndSuccessfulSave(bool save, bool reenable, bool failSave)
+    {
+        using var chat = Chat(new TobooChatTests.FakeClient());
+        var wake = new WakeSpeech();
+        var cloud = new CloudSpeech();
+        var store = CloudOptions();
+        store.Save(0, true, true, correctWakeText: true);
+        using var voice = new ViewModels.VoiceViewModel(chat, new Speech(), recognitionStore: store, cloudSpeech: cloud, wakeSpeech: wake);
+        await voice.InitializeAsync();
+        voice.CorrectWakeTranscript = false;
+        if (reenable) voice.CorrectWakeTranscript = true;
+        if (save)
+        {
+            if (failSave) voice.ApiKeyDraft = "invalid\nkey";
+            voice.SaveRecognitionSettingsCommand.Execute(null);
+            if (failSave) Assert.Contains("未保存", voice.VoiceSettingsStatus);
+            else Assert.Contains("已保存", voice.VoiceSettingsStatus);
+        }
+        Assert.True(store.Current.CorrectWakeText);
+        cloud.Correction.SetResult("测试");
+        voice.ToggleWakeCommand.Execute(null);
+        await Until(() => wake.Waits.Count == 1);
+        wake.Waits[0].Result.SetResult("");
+        await Until(() => wake.Captures.Count == 1);
+        wake.Captures[0].Result.SetResult("测试");
+        await Until(() => chat.Draft == "测试");
+        Assert.Equal(save && reenable && !failSave ? 1 : 0, cloud.Corrections);
         await voice.CloseWakeAsync();
     }
 

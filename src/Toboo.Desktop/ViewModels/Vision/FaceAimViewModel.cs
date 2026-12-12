@@ -77,7 +77,7 @@ public sealed partial class FaceAimViewModel : ObservableObject
             FollowAxesIndex = baseline.PanEnabled && baseline.TiltEnabled ? 2 : baseline.PanEnabled ? 0
                 : baseline.TiltEnabled ? 1 : throw new ArgumentException("至少需要选择一个跟随轴。");
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException)
         {
             baseline = new(); GeometryMode = 0; DirectionsConfirmed = false;
             Status = $"配置未载入，请重新设置：{error.Message}";

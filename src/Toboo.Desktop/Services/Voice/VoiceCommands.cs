@@ -9,15 +9,21 @@ internal static class VoiceCommands
     private static readonly string[] PolitePrefixes = ["麻烦你帮我", "麻烦你", "麻烦", "请帮我", "请你", "帮我", "请"];
     private static readonly Dictionary<string, VoiceCommand> Phrases = BuildPhrases();
 
-    internal static VoiceCommand Match(string text) => Phrases.GetValueOrDefault(CommandText(text));
+    internal static VoiceCommand Match(string text)
+    {
+        var command = Phrases.GetValueOrDefault(CommandText(text));
+        return command == VoiceCommand.StartFollow && (text.Contains('？') || text.Contains('?'))
+            ? VoiceCommand.None : command;
+    }
 
     internal static bool SupportsCorrection(string original, string corrected, VoiceCommand command)
     {
+        // Only an explicit command in the original transcript can start motion.
+        if (command is VoiceCommand.StartFollow or VoiceCommand.None) return false;
         var source = CommandText(original);
         var target = CommandText(corrected);
-        var verbs = command == VoiceCommand.StartFollow ? StartVerbs : StopVerbs;
-        // Require the original utterance to express the same action, even when the model fixes the subject.
-        return verbs.Any(verb => source.StartsWith(verb, StringComparison.Ordinal)) && IsWithinOneEdit(source, target);
+        return StopVerbs.Any(verb => source.StartsWith(verb, StringComparison.Ordinal))
+            && TranscriptCorrection.IsConservative(source, target);
     }
 
     internal static string FollowText(VoiceCommand command) =>
@@ -33,17 +39,6 @@ internal static class VoiceCommands
         return phrase;
     }
 
-    private static bool IsWithinOneEdit(string source, string target)
-    {
-        if (source.Length == target.Length)
-            return source.Zip(target).Count(chars => chars.First != chars.Second) <= 1;
-        if (source.Length < target.Length) (source, target) = (target, source);
-        if (source.Length != target.Length + 1) return false;
-        var index = 0;
-        while (index < target.Length && source[index] == target[index]) index++;
-        return source.AsSpan(index + 1).SequenceEqual(target.AsSpan(index));
-    }
-
     private static Dictionary<string, VoiceCommand> BuildPhrases()
     {
         var phrases = new Dictionary<string, VoiceCommand>(StringComparer.Ordinal);
@@ -55,10 +50,9 @@ internal static class VoiceCommands
         }
 
         string[] followSubjects = ["跟随", "跟踪", "实物跟随", "人脸跟随", "人脸跟踪", "云台跟随", "云台跟踪",
-            "摄像机跟随", "摄像机跟踪", "摄像机跟谁", "摄像机根随",
-            "摄像头跟随", "摄像头跟踪", "摄像头跟谁", "摄像头根随"];
+            "摄像机跟随", "摄像机跟踪", "摄像头跟随", "摄像头跟踪"];
         Add(VoiceCommand.StartFollow, StartVerbs, followSubjects);
-        Add(VoiceCommand.StopFollow, StopVerbs, followSubjects);
+        Add(VoiceCommand.StopFollow, StopVerbs, [.. followSubjects, "摄像机跟谁", "摄像机根随", "摄像头跟谁", "摄像头根随"]);
         Add(VoiceCommand.DisableWake, ["关闭", "关掉", "关了", "关", "停用", "停止", "关闭掉"],
             ["语音唤醒", "语音唤醒功能", "唤醒功能", "唤醒监听", "语音监听"]);
         Add(VoiceCommand.DisableWake, ["关闭", "关掉", "关了"], ["语音"]);

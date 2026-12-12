@@ -7,6 +7,16 @@ namespace Toboo.Desktop.Tests;
 
 public sealed class DepthWorkerTests
 {
+    [Fact]
+    public async Task InvalidModelReportsDepthFailureWithoutFaultingTheCameraSession()
+    {
+        using var buffer = new LatestFrameBuffer();
+        string? failure = null;
+        await DepthPreviewWorker.RunAsync(buffer, (_, _) => throw new InvalidOperationException(),
+            message => failure = message, CancellationToken.None, typeof(DepthWorkerTests).Assembly.Location);
+        Assert.Contains("深度模型校验失败", failure);
+    }
+
     [DepthModelFact]
     public async Task WorkerConsumesLatestFrameAndDisposesNativeInputOnCancellation()
     {

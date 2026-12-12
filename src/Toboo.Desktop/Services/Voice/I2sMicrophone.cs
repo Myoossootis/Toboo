@@ -61,7 +61,7 @@ internal sealed class I2sMicrophone : IMicrophoneCapture, IStreamingMicrophoneCa
             if (finishRequested?.Invoke() == true) return;
             do
             {
-                var receivedBytes = await CaptureSessionAsync(bus, incoming, started, receive, finishRequested, cancellation).ConfigureAwait(false);
+                var receivedBytes = await CaptureSessionAsync(bus, incoming, started, receive, finishRequested, continuous, cancellation).ConfigureAwait(false);
                 if (continuous && receivedBytes == 0) throw new IOException("ESP32 采音已结束，但没有返回音频。");
             } while (continuous);
         }
@@ -69,25 +69,37 @@ internal sealed class I2sMicrophone : IMicrophoneCapture, IStreamingMicrophoneCa
     }
 
     private static async Task<int> CaptureSessionAsync(SharedEsp32 bus, ChannelReader<MicPacket> incoming,
-        Action? started, Action<MicPacket> receive, Func<bool>? finishRequested, CancellationToken cancellation)
+        Action? started, Action<MicPacket> receive, Func<bool>? finishRequested, bool continuous, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         var session = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(4)) | 1u;
         var id = session.ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
         var admitted = false;
+        var confirmed = false;
         var ended = false;
+        var stopSent = false;
+        uint expected = 0;
+        var receivedBytes = 0;
+        bool IsBegin(MicPacket packet) => string.Equals(packet.Text, "MIC_BEGIN," + id, StringComparison.OrdinalIgnoreCase);
+        void Validate(MicPacket packet)
+        {
+            ended = packet.Session == session && packet.Kind is 2 or 3;
+            if (packet.Session != session || packet.Sequence != expected++ || packet.Kind is not (1 or 2))
+                throw new IOException("采音丢帧或设备报告错误，本次语音已取消。");
+            if (ended) return;
+            if (packet.Pcm.Length == 0) throw new IOException("ESP32 返回了空音频帧。");
+            receivedBytes += packet.Pcm.Length;
+            if (receivedBytes > MaximumSessionBytes) throw new IOException("采音超过时长限制。");
+        }
         try
         {
             bus.WriteLine("MIC_START," + id);
             admitted = true;
             var begin = await NextAsync(incoming, cancellation).ConfigureAwait(false);
-            if (!string.Equals(begin.Text, "MIC_BEGIN," + id, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("ESP32 未确认本次采音。");
+            if (!IsBegin(begin)) throw new IOException("ESP32 未确认本次采音。");
+            confirmed = true;
             started?.Invoke();
-            var receivedBytes = 0;
-            uint expected = 0;
             var watch = Stopwatch.StartNew();
-            var stopSent = false;
             while (true)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -96,14 +108,8 @@ internal sealed class I2sMicrophone : IMicrophoneCapture, IStreamingMicrophoneCa
                     bus.WriteLine("MIC_STOP," + id); stopSent = true;
                 }
                 var packet = await NextAsync(incoming, cancellation).ConfigureAwait(false);
-                ended = packet.Session == session && packet.Kind is 2 or 3;
-                if (packet.Session != session || packet.Sequence != expected++ || packet.Kind is not (1 or 2))
-                    throw new IOException("采音丢帧或设备报告错误，本次语音已取消。");
-                if (packet.Kind == 2) return receivedBytes;
-                if (packet.Pcm.Length == 0) throw new IOException("ESP32 返回了空音频帧。");
-                receivedBytes += packet.Pcm.Length;
-                if (receivedBytes > MaximumSessionBytes)
-                    throw new IOException("采音超过时长限制。");
+                Validate(packet);
+                if (ended) return receivedBytes;
                 receive(packet);
             }
         }
@@ -111,17 +117,36 @@ internal sealed class I2sMicrophone : IMicrophoneCapture, IStreamingMicrophoneCa
         {
             if (admitted && !ended)
             {
+                var verifyEnd = continuous && cancellation.IsCancellationRequested;
+                IOException? invalid = null;
                 try
                 {
-                    bus.WriteLine("MIC_STOP," + id);
+                    if (!stopSent) bus.WriteLine("MIC_STOP," + id);
                     using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(1));
                     while (!ended)
                     {
                         var packet = await incoming.ReadAsync(drain.Token).ConfigureAwait(false);
-                        ended = packet.Session == session && packet.Kind is 2 or 3;
+                        // EndCapture also stops a stream by cancellation. Only a clean END can
+                        // commit the recognition, including a stop during session renewal.
+                        if (verifyEnd && invalid is null)
+                        {
+                            if (!confirmed && IsBegin(packet)) { confirmed = true; continue; }
+                            try
+                            {
+                                Validate(packet);
+                                if (!confirmed) throw new IOException("ESP32 未确认本次采音。");
+                            }
+                            catch (IOException error) { invalid = error; }
+                        }
+                        else ended = packet.Session == session && packet.Kind is 2 or 3;
                     }
                 }
-                catch (Exception) { bus.Dispose(); }
+                catch (Exception error)
+                {
+                    bus.Dispose();
+                    if (verifyEnd) invalid = new IOException("ESP32 采音未正常结束，本次语音已取消。", error);
+                }
+                if (invalid is not null) throw invalid;
             }
         }
     }

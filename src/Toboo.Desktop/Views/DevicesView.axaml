@@ -79,11 +79,11 @@
                     </StackPanel>
                     <TextBox x:Name="SpeechApiKeyBox" Text="{Binding Voice.ApiKeyDraft}" PasswordChar="●" Watermark="DeepSeek API Key（留空保留已保存密钥）" MaxLength="1024" />
                     <CheckBox Content="连续语音使用 DeepSeek 纠错" IsChecked="{Binding Voice.CorrectWakeTranscript}" />
-                    <TextBlock Text="开启后，连续对话只上传转写文字用于纠错，使用此处的 API Key。"
+                    <TextBlock Text="勾选并保存后，连续对话会用此密钥上传转写文字进行纠错。取消勾选立即停止上传纠错文字。"
                                Classes="caption" TextWrapping="Wrap" />
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                       <Button Content="保存语音设置" Command="{Binding Voice.SaveRecognitionSettingsCommand}" Classes="quiet" />
-                      <Button Grid.Column="1" Content="清除密钥" Command="{Binding Voice.ClearSpeechKeyCommand}" Classes="textlink" IsVisible="{Binding Voice.HasCloudKey}" />
+                      <Button Grid.Column="1" Content="清除密钥" Command="{Binding Voice.ClearSpeechKeyCommand}" Classes="textlink" IsVisible="{Binding Voice.CanClearSpeechKey}" />
                     </Grid>
                   </StackPanel>
                   <TextBlock Text="{Binding Voice.VoiceSettingsStatus}" Classes="caption" TextWrapping="Wrap" />

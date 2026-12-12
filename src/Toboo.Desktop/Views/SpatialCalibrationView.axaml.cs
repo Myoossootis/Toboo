@@ -120,7 +120,7 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
 
     private void StartCamera(object? sender, RoutedEventArgs args)
     {
-        if (camera is null || active is not null) return;
+        if (disposed || camera is null || active is not null) return;
         var mount = new RangeMount((double)(RightOffset.Value ?? 0) / 1000,
             (double)(DownOffset.Value ?? 0) / 1000, (double)(ForwardOffset.Value ?? 0) / 1000);
         map = new(mount, (int)(NearDistance.Value ?? 350));
@@ -150,6 +150,7 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
 
     private async Task RunCameraAsync(int index, long started, double tagMeters, CancellationTokenSource opening, CancellationToken token)
     {
+        var released = Task.CompletedTask;
         try
         {
             await Task.Run(() => MappingCameraSession.RunAsync(index, new(), started,
@@ -157,32 +158,56 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
                 async frame => await Dispatcher.UIThread.InvokeAsync(() => Present(frame, token)), token,
                 async (depth, at) => await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    if (!token.IsCancellationRequested)
+                    if (!disposed && !token.IsCancellationRequested)
                         PresentDepth(depth, $"实时估计 · 输入距今 {Stopwatch.GetElapsedTime(started).TotalSeconds - at.TotalSeconds:0.0} s");
                 }),
                 message => Dispatcher.UIThread.Post(() =>
                 {
-                    if (!token.IsCancellationRequested) DepthStatus.Text = "深度预览不可用 · " + message;
+                    if (!disposed && !token.IsCancellationRequested) DepthStatus.Text = "深度预览不可用 · " + message;
                 })), token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception error) when (error is IOException or InvalidOperationException or OpenCvSharp.OpenCVException)
-        { PoseStatus.Text = "摄像头采集结束 · " + error.Message; }
+        catch (CameraReleaseTimeoutException error)
+        {
+            released = error.Released;
+            if (!disposed) PoseStatus.Text = error.Message;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or OpenCvSharp.OpenCVException)
+        { if (!disposed) PoseStatus.Text = "摄像头采集结束 · " + error.Message; }
         finally
         {
-            opening.Cancel(); timer.Stop(); active = null;
-            SetCaptureOwned(false);
-            opening.Dispose();
+            opening.Cancel(); timer.Stop();
             Interlocked.Exchange(ref requestSample, 0);
-            StartButton.IsEnabled = camera is not null;
-            DemoButton.IsEnabled = PhotoButton.IsEnabled = MountInputs.IsEnabled = true;
-            StopButton.IsEnabled = SampleButton.IsEnabled = false;
-            Advice.Text = "采集已停止";
-            RangeStatus.Text = "距离 — · 采集已停止";
-            DepthStatus.Text = "已停止 · 保留最后一帧";
-            CameraPlaceholder.Text = "摄像头未开启";
-            Map.Show(map, false);
+            if (!disposed)
+            {
+                StopButton.IsEnabled = SampleButton.IsEnabled = false;
+                Advice.Text = "采集已停止";
+                RangeStatus.Text = "距离 — · 采集已停止";
+                DepthStatus.Text = "已停止 · 保留最后一帧";
+                CameraPlaceholder.Text = "摄像头未开启";
+                Map.Show(map, false);
+            }
+            // Navigation and exit can complete while the driver still owns the camera.
+            if (released.IsCompleted) ReleaseCamera(opening);
+            else _ = ReleaseCameraWhenReadyAsync(opening, released);
         }
+    }
+
+    private async Task ReleaseCameraWhenReadyAsync(CancellationTokenSource opening, Task released)
+    {
+        await released;
+        ReleaseCamera(opening);
+        if (!disposed) PoseStatus.Text = "摄像头已释放，可以重新采集。";
+    }
+
+    private void ReleaseCamera(CancellationTokenSource opening)
+    {
+        active = null;
+        opening.Dispose();
+        if (disposed) return;
+        SetCaptureOwned(false);
+        StartButton.IsEnabled = camera is not null;
+        DemoButton.IsEnabled = PhotoButton.IsEnabled = MountInputs.IsEnabled = true;
     }
 
     private void Present(MappingFrame frame, CancellationToken token)
@@ -204,7 +229,7 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
 
     private async void PollRange(object? sender, EventArgs args)
     {
-        if (active is null || map is null) return;
+        if (active is not { IsCancellationRequested: false } || map is null) return;
         var now = Stopwatch.GetElapsedTime(origin);
         if (lcd?.CanReadRange != true)
         {
@@ -296,9 +321,9 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
                 (double)(ForwardOffset.Value ?? 0) / 1000), (int)(NearDistance.Value ?? 350));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or OpenCvSharp.OpenCVException or ArgumentException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or OpenCvSharp.OpenCVException or ArgumentException)
         { if (!token.IsCancellationRequested) CalibrationStatus.Text = "标定失败 · " + error.Message; }
-        finally { calibrating = false; SampleButton.IsEnabled = active is not null; }
+        finally { calibrating = false; if (!disposed) SampleButton.IsEnabled = active is { IsCancellationRequested: false }; }
     }
 
     private async void SavePatterns(object? sender, RoutedEventArgs args)
@@ -391,7 +416,7 @@ public sealed partial class SpatialCalibrationView : UserControl, IDisposable
             PresentDepth(result, "照片估计");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { DepthStatus.Text = "照片分析已停止"; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
             OpenCvSharp.OpenCVException or ArgumentException)
         { DepthStatus.Text = "照片分析失败 · " + error.Message; }
         finally

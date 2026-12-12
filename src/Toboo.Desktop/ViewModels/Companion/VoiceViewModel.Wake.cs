@@ -29,7 +29,7 @@ public sealed partial class VoiceViewModel
     private bool WakeAvailable => capabilities is { CanListen: true } && wakeSpeech is not null
         && (!IsI2sMicrophone || moduleWakeSpeech is not null && !string.IsNullOrWhiteSpace(MicrophonePort));
     private bool CanUseWake => !disposed && wakeEnabled && WakeAvailable && !Initializing
-        && input is null && output is null && !chat.IsBusy && !chat.RemoteRunning && !chat.HasPending
+        && input is null && output is null && !chat.IsBusy && !chat.IsStopping && !chat.RemoteRunning && !chat.HasPending
         && string.IsNullOrWhiteSpace(chat.Draft);
 
     partial void OnWakeStatusChanged(string value) => OnPropertyChanged(nameof(VoiceActivityMessage));
@@ -82,6 +82,7 @@ public sealed partial class VoiceViewModel
                 ?? (capabilities?.CanListen == false ? "唤醒后的转写需要 Windows 中文语音识别组件。"
                 : IsI2sMicrophone && string.IsNullOrWhiteSpace(MicrophonePort) ? "请在设备页选择 ESP32-S3 麦克风串口。"
                 : !wakeEnabled ? ""
+                : chat.IsStopping ? "正在停止对话…"
                 : chat.IsBusy || chat.RemoteRunning ? "等待回复 · 回复后" + (voiceSessionActive ? "继续听" : "恢复唤醒")
                 : chat.HasPending ? "发送状态待确认 · 语音已暂停"
                 : !string.IsNullOrWhiteSpace(chat.Draft) ? "正在编辑文字 · 语音已暂停"
@@ -170,40 +171,45 @@ public sealed partial class VoiceViewModel
                 ShowVoiceOutcome("这段语音太长，请分成几句说。");
                 return;
             }
-            OriginalTranscript = text;
             var normalized = TranscriptCorrection.NormalizeTerms(text);
             AudioDiagnostics = "";
             WakeCorrectionNotice = "";
-            CorrectedTranscript = normalized;
             var command = VoiceCommands.Match(text);
             if (command != VoiceCommand.None)
             {
+                OriginalTranscript = text;
+                CorrectedTranscript = normalized;
                 await ExecuteWakeCommandAsync(command, corrected: false, cancellation);
                 return;
             }
-            if (recognitionStore.Current.CorrectWakeText)
+            var result = normalized;
+            var needsReview = false;
+            if (CorrectWakeTranscript && wakeCorrectionApproved)
             {
                 if (TranscriptCorrection.RestoreKnownReadingRequest(text) is { } restored)
                 {
-                    CorrectedTranscript = restored;
+                    result = restored;
                     WakeCorrectionNotice = "本地纠错 · 已校正朗读请求";
                 }
-                else CorrectedTranscript = await CorrectWakeTextAsync(normalized, cancellation);
+                else (result, needsReview) = await CorrectWakeTextAsync(text, normalized, cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 if (!CanUseWake) return;
-                command = VoiceCommands.Match(CorrectedTranscript);
-                if (command != VoiceCommand.None)
-                {
-                    if (VoiceCommands.SupportsCorrection(text, CorrectedTranscript, command))
-                        await ExecuteWakeCommandAsync(command, corrected: true, cancellation);
-                    else WakeCorrectionNotice = "语音指令不明确 · 请重新说一遍";
-                    return;
-                }
             }
             else WakeCorrectionNotice = "连续语音纠错未开启 · 使用本地转写";
+            OriginalTranscript = text;
+            CorrectedTranscript = result;
+            command = VoiceCommands.Match(result);
+            if (!needsReview && command != VoiceCommand.None)
+            {
+                if (VoiceCommands.SupportsCorrection(text, result, command))
+                    await ExecuteWakeCommandAsync(command, corrected: true, cancellation);
+                else WakeCorrectionNotice = "语音指令不明确 · 请重新说一遍";
+                return;
+            }
             IsListening = false;
             chat.Draft = CorrectedTranscript;
-            if (chat.CanSend)
+            if (needsReview) ShowVoiceOutcome("纠错建议可能改变原意，已填入原文。请核对后发送。");
+            else if (chat.CanSend)
             {
                 Status = "已识别，正在发送…";
                 chat.SendCommand.Execute(null);
@@ -246,38 +252,40 @@ public sealed partial class VoiceViewModel
         WakeCorrectionNotice = result ?? "当前无法执行跟随指令";
     }
 
-    private async Task<string> CorrectWakeTextAsync(string original, CancellationToken cancellation)
+    private async Task<(string Text, bool NeedsReview)> CorrectWakeTextAsync(
+        string original, string normalized, CancellationToken cancellation)
     {
         if (cloudApiKey is not { Length: > 0 } key)
         {
             WakeCorrectionNotice = "连续语音纠错需要保存 DeepSeek API Key · 使用本地转写";
-            return original;
+            return (original, false);
         }
         WakeStatus = "正在用 DeepSeek 校正转写…";
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            var corrected = await cloudSpeech.CorrectAsync(original, key, deadline.Token);
+            var corrected = await cloudSpeech.CorrectAsync(normalized, key, deadline.Token);
             deadline.Token.ThrowIfCancellationRequested();
             if (TranscriptCorrection.IsConservative(original, corrected))
             {
                 corrected = corrected.Trim();
                 WakeCorrectionNotice = corrected == original ? "DeepSeek 纠错 · 模型保留原文" : "DeepSeek 纠错 · 已校正文字";
-                return corrected;
+                return (corrected, false);
             }
-            WakeCorrectionNotice = "DeepSeek 纠错改动超出允许范围 · 保留原文";
+            WakeCorrectionNotice = "DeepSeek 纠错建议待核对 · 已保留原文";
+            return (original, true);
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && deadline.IsCancellationRequested)
         {
             WakeCorrectionNotice = "DeepSeek 纠错超时 · 保留原文";
         }
-        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException)
+        catch (Exception error) when (IsCorrectionFailure(error))
         {
             cancellation.ThrowIfCancellationRequested();
             WakeCorrectionNotice = "DeepSeek 纠错请求失败 · 保留原文";
         }
-        return original;
+        return (original, false);
     }
 
     private bool TryHandleVoiceSessionCommand(VoiceCommand command)

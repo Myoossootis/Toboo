@@ -10,7 +10,8 @@ public sealed record ChatExpression(string Label, double Score, double AgeMs, do
 public sealed record ChatSendRequest(string Action, string SessionId, string RequestId, string Text,
     string Provider, string Model, string Style, ChatExpression? Expression);
 public sealed record ChatAcknowledgement(bool Accepted, bool Duplicate, string RequestId);
-public sealed record ChatStatus(string Service, int Protocol, bool Compatible, bool Tools, string Isolation, string? Version = null);
+public sealed record ChatStatus(string Service, int Protocol, bool Compatible, bool Tools, string Isolation, string? Version = null,
+    bool StorageFailed = false);
 public sealed record ChatCatalogModel(string Id, string Name);
 public sealed record ChatCatalogGroup(string Id, string Name, ChatCatalogModel[] Models);
 public sealed record ChatCatalog(ChatCatalogGroup[] Groups, int Failures);

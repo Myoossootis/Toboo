@@ -24,6 +24,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly ControllerSettings initialSettings;
     private readonly List<ErrorSample> history = [];
     private CancellationTokenSource? cancellation;
+    private CancellationTokenSource? pendingFollow;
     private Task? activeSession;
     private TaskCompletionSource? sessionFinished;
     private readonly Stopwatch displayClock = new();
@@ -88,7 +89,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(OutputLabel))] private bool isFollowing;
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanConfigure), nameof(CanStart), nameof(CanStartFollow))]
-    [NotifyCanExecuteChangedFor(nameof(StartCommand), nameof(RefreshCamerasCommand), nameof(LoadFirstFrameCommand), nameof(LoadExampleCommand), nameof(ResetParametersCommand))]
+    [NotifyCanExecuteChangedFor(nameof(StartCommand), nameof(StopCommand), nameof(RefreshCamerasCommand), nameof(LoadFirstFrameCommand), nameof(LoadExampleCommand), nameof(ResetParametersCommand))]
     private bool isChangingMode;
     [ObservableProperty] private string cameraModelLabel = "相机角度模型：待配置，可先预览表情。";
     public string OutputLabel => IsFollowing ? "人脸实物跟随 · 请求角度" : "视觉预览 · 独立于舵机";
@@ -135,8 +136,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanConfigure), nameof(CanStart), nameof(CanStartFollow))]
     private bool calibrationActive;
-    public bool CanConfigure => !IsRunning && !IsLoadingPreview && !IsChangingMode && !CalibrationActive;
-    private bool CanBeginSession => !IsRunning && !IsLoadingPreview && !CalibrationActive && !(IsCameraSource && cameraFaulted);
+    public bool CanConfigure => !disposed && !IsRunning && !IsLoadingPreview && !IsChangingMode && !CalibrationActive;
+    private bool CanBeginSession => !disposed && !IsRunning && !IsLoadingPreview && !CalibrationActive && !(IsCameraSource && cameraFaulted);
     public bool IsVideoSource => SourceIndex == 2;
     public bool IsCsrt => IsVideoSource && AlgorithmIndex == 1;
     public bool CanChooseTarget => !IsSimulation && (!IsVideoSource || AlgorithmIndex == 0);
@@ -319,20 +320,29 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public async Task StartFollowAsync()
     {
         if (!CanStartFollow) return;
+        using var transition = new CancellationTokenSource();
+        pendingFollow = transition;
         IsChangingMode = true;
         try
         {
             await PreviewFollowTransition.RunAsync(
-                () => IsRunning ? StopAsync() : Task.CompletedTask,
+                StopSessionAsync,
                 () => CanBeginSession && IsCameraSource && IsFace && Servo.CanFollow && FaceAim.DirectionsConfirmed,
                 () =>
                 {
                     var run = RunSessionAsync(true, switching: true);
-                    IsChangingMode = false; // The new session has acquired ownership before yielding.
+                    EndTransition(); // The new session has acquired ownership before yielding.
                     return run;
-                });
+                }, transition.Token);
         }
-        finally { IsChangingMode = false; }
+        finally { EndTransition(); }
+
+        void EndTransition()
+        {
+            if (!ReferenceEquals(pendingFollow, transition)) return;
+            pendingFollow = null;
+            IsChangingMode = false;
+        }
     }
 
     private async Task RunSessionAsync(bool follow, bool switching = false)
@@ -368,7 +378,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         CameraModelLabel = activeFaceSettings?.Camera is { } cameraModel
             ? cameraModel.Approximate ? "相机角度模型：估算参数，非实测标定。" : "相机角度模型：针孔内参。"
             : "相机角度模型：待配置，可先预览表情。";
-        if (activeFaceSettings is not null && Servo.TiltCalibrationSaved)
+        if (activeFaceSettings is not null && Servo.HasSavedBounds)
             activeFaceSettings = activeFaceSettings with { PanMinDegrees = Servo.PanMin, PanMaxDegrees = Servo.PanMax,
                 TiltMinDegrees = Servo.TiltFloor, TiltMaxDegrees = Servo.TiltCeiling };
         if (follow)
@@ -463,11 +473,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand(CanExecute = nameof(IsRunning))]
-    public async Task StopAsync()
+    private bool CanStopSession => IsRunning || IsChangingMode;
+
+    [RelayCommand(CanExecute = nameof(CanStopSession))]
+    public Task StopAsync()
+    {
+        pendingFollow?.Cancel();
+        return StopSessionAsync();
+    }
+
+    private Task StopSessionAsync()
     {
         cancellation?.Cancel();
-        if (sessionFinished is not null) await sessionFinished.Task;
+        return sessionFinished?.Task ?? Task.CompletedTask;
     }
 
     [RelayCommand(CanExecute = nameof(CanConfigure))]
@@ -690,6 +708,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (expressionTimer is not null) expressionTimer.Tick -= ExpireExpression;
         Servo.PropertyChanged -= ServoChanged;
         FaceAim.PropertyChanged -= FaceAimChanged;
+        pendingFollow?.Cancel();
         cancellation?.Cancel();
         Preview?.Dispose();
         FramePresented = null;

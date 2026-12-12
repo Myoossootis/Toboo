@@ -4,6 +4,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
 using Toboo.Vision;
 using Toboo.Desktop.Controls;
+using Toboo.Desktop.Services;
 using Toboo.Desktop.Views;
 using Xunit;
 
@@ -11,6 +12,36 @@ namespace Toboo.Desktop.Tests;
 
 public sealed class MappingPreviewTests
 {
+    [Fact]
+    public async Task BlockedCameraReturnsOnTimeoutButRetainsOwnershipUntilTheDriverExits()
+    {
+        const int device = 15476;
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = CameraCaptureWorker.Start(device, () =>
+        {
+            started.SetResult();
+            release.Wait(TimeSpan.FromSeconds(10));
+            throw new IOException("Late driver failure");
+        });
+        CameraReleaseTimeoutException timeout;
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            timeout = await Assert.ThrowsAsync<CameraReleaseTimeoutException>(() =>
+                CameraCaptureWorker.WaitForReleaseAsync(worker, TimeSpan.FromMilliseconds(20)));
+            Assert.False(timeout.Released.IsCompleted);
+            await Assert.ThrowsAsync<IOException>(() => CameraCaptureWorker.Start(device, () => Assert.Fail("Overlapping capture")));
+        }
+        finally
+        {
+            release.Set();
+            await Assert.ThrowsAsync<IOException>(() => worker.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        await timeout.Released.WaitAsync(TimeSpan.FromSeconds(3));
+        await CameraCaptureWorker.Start(device, () => { });
+    }
+
     [AvaloniaFact]
     public async Task DemoShowsTrajectoryAndNearObstacleWithoutDevices()
     {

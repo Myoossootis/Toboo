@@ -12,14 +12,32 @@ using Xunit;
 
 namespace Toboo.Desktop.Tests;
 
-public sealed class TobooChatTests
+public sealed class TobooChatTests : IDisposable
 {
-    private static string StateFile() => Path.Combine(Path.GetTempPath(), "toboo-chat-tests", Guid.NewGuid().ToString("N"), "client.json");
+    private readonly string scratch = Path.Combine(Path.GetTempPath(), "toboo-chat-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly List<string> stateFiles = [];
+    private string StateFile()
+    {
+        var file = Path.Combine(scratch, $"client-{stateFiles.Count}.json");
+        stateFiles.Add(file);
+        return file;
+    }
+    public void Dispose()
+    {
+        if (!Directory.Exists(scratch)) return;
+        foreach (var file in stateFiles)
+        {
+            File.Delete(file); File.Delete(file + ".lock"); File.Delete(file + ".tmp");
+        }
+        Directory.Delete(scratch);
+    }
     internal sealed class FakeClient : ITobooChatClient
     {
         public int Sends;
         public bool LoseAcknowledgement, Incompatible, MissingModel;
         public bool StreamReply;
+        public string? RejectNew, RejectSend;
+        public bool StorageFailed;
         public readonly List<JsonElement> Calls = [];
         public readonly List<ChatTurn> Turns = [];
         public Action? BeforeStop { get; set; }
@@ -28,19 +46,27 @@ public sealed class TobooChatTests
         {
             var json = JsonSerializer.SerializeToElement(request, TobooChatClient.Json); Calls.Add(json);
             object result = json.GetProperty("action").GetString() switch {
-                "status" => new ChatStatus("toboo-chat", 1, true, Incompatible, "owned-transcripts-direct-llm", "1.0.2"),
+                "status" => new ChatStatus("toboo-chat", 1, !StorageFailed, Incompatible, "owned-transcripts-direct-llm", "1.0.2", StorageFailed),
                 "models" => new ChatCatalog([new("provider", "DeepSeek", [new(MissingModel ? "other" : "flash", "Flash")])], 0),
                 "list" => new ChatSessions(Session is null ? [] : [new(Session, "测试会话", 1)]),
                 "new" => New(),
                 "send" => Send(),
-                "view" => new ChatView(Session, Calls.Count, false, false, 0, [.. Turns]),
+                "view" => Session != json.GetProperty("sessionId").GetString()
+                    ? throw new ChatConnectionException("未找到会话", "NOT_FOUND")
+                    : new ChatView(Session, Calls.Count, false, false, 0, [.. Turns]),
                 "stop" => Stop(),
                 _ => throw new InvalidOperationException(),
             };
             return Task.FromResult(JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(result, TobooChatClient.Json), TobooChatClient.Json)!);
-            object New() { Session = json.GetProperty("sessionId").GetString(); return new { sessionId = Session }; }
+            object New()
+            {
+                if (RejectNew is { } code) throw new ChatConnectionException("创建会话失败", code);
+                Session = json.GetProperty("sessionId").GetString();
+                return new { sessionId = Session };
+            }
             object Send()
             {
+                if (RejectSend is { } code) throw new ChatConnectionException("请求被拒绝", code);
                 var body = json.Deserialize<ChatSendRequest>(TobooChatClient.Json)!;
                 var duplicate = Turns.Any(t => t.RequestId == body.RequestId);
                 if (!duplicate)
@@ -110,6 +136,100 @@ public sealed class TobooChatTests
         using var restored = new ChatViewModel(client, new(file));
         await restored.ConnectAsync(); Assert.False(restored.HasPending); Assert.Equal(1, client.Sends); Assert.Equal(2, restored.Messages.Count);
         Assert.Equal("", restored.Draft);
+    }
+    [AvaloniaFact]
+    public async Task SessionCapPreservesDraftAndAllowsOpeningExistingHistory()
+    {
+        var client = new FakeClient { Session = Guid.NewGuid().ToString(), RejectNew = "LIMIT" };
+        var file = StateFile();
+        using var chat = new ChatViewModel(client, new(file));
+        await chat.ConnectAsync();
+        chat.Draft = "第 101 个会话";
+        await chat.SendAsync();
+        Assert.False(chat.HasPending);
+        Assert.False(chat.CanStop);
+        Assert.True(chat.CanChoose);
+        Assert.Equal("第 101 个会话", chat.Draft);
+        var saved = new ChatStateStore(file).Load();
+        Assert.Null(saved.Pending);
+        Assert.Null(saved.SessionId);
+        await chat.ConnectAsync();
+        chat.SelectedSession = Assert.Single(chat.Sessions);
+        await chat.OpenSessionCommand.ExecuteAsync(null);
+        Assert.False(chat.HasError);
+        Assert.Equal(client.Session, new ChatStateStore(file).Load().SessionId);
+        Assert.Equal(0, client.Sends);
+    }
+    [AvaloniaTheory]
+    [InlineData("LIMIT")]
+    [InlineData("INVALID_MODEL")]
+    [InlineData("BUSY")]
+    [InlineData("CANCELLED")]
+    public async Task ExplicitSendRejectionKeepsTheSessionAndDraftButReleasesPending(string code)
+    {
+        var client = new FakeClient { RejectSend = code };
+        var file = StateFile();
+        using var chat = new ChatViewModel(client, new(file));
+        await chat.ConnectAsync();
+        chat.Draft = "被明确拒绝的请求";
+        await chat.SendAsync();
+        Assert.True(chat.HasError);
+        Assert.False(chat.HasPending);
+        Assert.True(chat.CanChoose);
+        Assert.False(chat.CanStop);
+        Assert.Equal("被明确拒绝的请求", chat.Draft);
+        var saved = new ChatStateStore(file).Load();
+        Assert.Null(saved.Pending);
+        Assert.Equal(client.Session, saved.SessionId);
+        chat.NewChatCommand.Execute(null);
+        Assert.Equal("被明确拒绝的请求", chat.Draft);
+        Assert.Null(new ChatStateStore(file).Load().SessionId);
+    }
+    [AvaloniaFact]
+    public async Task StopCanResolveMissingPendingSessionEvenIfTheSessionCapWasReached()
+    {
+        var client = new FakeClient { RejectNew = "CONNECTION" };
+        var file = StateFile();
+        using var chat = new ChatViewModel(client, new(file));
+        await chat.ConnectAsync();
+        chat.Draft = "未确认创建的会话";
+        await chat.SendAsync();
+        Assert.True(chat.HasPending);
+        client.RejectNew = "LIMIT";
+        await chat.ConnectAsync();
+        Assert.True(chat.CanStop);
+        await chat.StopAsync();
+        Assert.False(chat.HasPending);
+        Assert.True(chat.CanChoose);
+        Assert.Equal("未确认创建的会话", chat.Draft);
+        Assert.Null(new ChatStateStore(file).Load().SessionId);
+        Assert.DoesNotContain(client.Calls, call => call.GetProperty("action").GetString() == "send");
+    }
+    [AvaloniaFact]
+    public async Task StorageFailureRequiresReconciliationOrExplicitRetryOfTheSameRequest()
+    {
+        var client = new FakeClient { RejectSend = "STORAGE" };
+        var file = StateFile();
+        using var chat = new ChatViewModel(client, new(file));
+        await chat.ConnectAsync();
+        chat.Draft = "等待保存";
+        await chat.SendAsync();
+        var pending = new ChatStateStore(file).Load().Pending;
+        Assert.NotNull(pending);
+        Assert.False(chat.IsConnected);
+        client.StorageFailed = true;
+        await chat.ConnectAsync();
+        Assert.False(chat.IsConnected);
+        Assert.Contains("无法保存", chat.Error);
+        client.StorageFailed = false;
+        client.RejectSend = null;
+        await chat.ConnectAsync();
+        Assert.True(chat.CanRetry);
+        Assert.Equal(0, client.Sends);
+        Assert.Equal(pending, new ChatStateStore(file).Load().Pending);
+        await chat.RetryCommand.ExecuteAsync(null);
+        Assert.Equal(pending.RequestId, Assert.Single(client.Turns).RequestId);
+        Assert.False(chat.HasPending);
     }
     [AvaloniaFact]
     public async Task ExplicitRetryPreservesRequestIdentityAndOriginalExpressionPayload()
@@ -208,6 +328,37 @@ public sealed class TobooChatTests
         await File.WriteAllTextAsync(file, "{\"service\":\"other-service\",\"protocol\":1,\"port\":9999,\"token\":\"sk-never-print-this\"}");
         var failure = await Assert.ThrowsAsync<ChatConnectionException>(() => client.CallAsync<ChatStatus>(new { action = "status" }));
         Assert.DoesNotContain("sk-never", failure.Message); Assert.Equal(1, handler.Calls);
+    }
+    [Fact]
+    public async Task TransportReadsBridgeAcknowledgementAndStorageFailureEnvelopes()
+    {
+        var file = StateFile();
+        Directory.CreateDirectory(scratch);
+        var token = new string('a', 64);
+        await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { service = "toboo-chat", protocol = 1, port = 37848, token }));
+        var send = new ChatSendRequest("send", Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), "你好",
+            "deepseek-account", "model-a", "natural", null);
+        var responses = new Queue<HttpResponseMessage>();
+        responses.Enqueue(new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(
+            new { result = new { accepted = true, duplicate = true, requestId = send.RequestId } })) });
+        responses.Enqueue(new(HttpStatusCode.BadRequest) { Content = new StringContent(
+            """{"error":{"code":"STORAGE","message":"聊天记录保存失败，已停止接收新消息。"}}""") });
+        responses.Enqueue(new(HttpStatusCode.OK) { Content = new StringContent(
+            """{"result":{"service":"toboo-chat","protocol":1,"compatible":false,"storageFailed":true,"tools":false,"isolation":"owned-transcripts-direct-llm"}}""") });
+        using var client = new TobooChatClient(file, new Handler(request =>
+        {
+            Assert.Equal(token, Assert.Single(request.Headers.GetValues("Authorization")));
+            return responses.Dequeue();
+        }));
+        var ack = await client.CallAsync<ChatAcknowledgement>(send);
+        Assert.Equal(new ChatAcknowledgement(true, true, send.RequestId), ack);
+        var failure = await Assert.ThrowsAsync<ChatConnectionException>(() =>
+            client.CallAsync<ChatAcknowledgement>(send with { RequestId = Guid.NewGuid().ToString() }));
+        Assert.Equal("STORAGE", failure.Code);
+        Assert.Contains("保存失败", failure.Message);
+        var status = await client.CallAsync<ChatStatus>(new { action = "status" });
+        Assert.True(status.StorageFailed);
+        Assert.False(status.Compatible);
     }
     [Fact]
     public void CorruptPendingStateIsNotSilentlyDropped()

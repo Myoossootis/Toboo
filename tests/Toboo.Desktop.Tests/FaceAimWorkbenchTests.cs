@@ -13,6 +13,21 @@ namespace Toboo.Desktop.Tests;
 public sealed class FaceAimWorkbenchTests
 {
     [Fact]
+    public void NullConfigurationReturnsToUnconfirmedPreview()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "null");
+            var model = new FaceAimViewModel(file);
+            Assert.False(model.DirectionsConfirmed);
+            Assert.Equal(0, model.GeometryMode);
+            Assert.Contains("未载入", model.Status);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
     public void TwentyDegreeSpeedRoundTripsAndHigherSpeedIsRejected()
     {
         var file = Path.Combine(Path.GetTempPath(), "UAVTrack-tests", Guid.NewGuid() + ".json");

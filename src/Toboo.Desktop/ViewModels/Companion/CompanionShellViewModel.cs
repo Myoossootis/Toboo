@@ -47,7 +47,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
         : Tracking.Servo.Busy ? "正在与云台通信，请稍候。"
         : SetupStep == 0 ? !Tracking.Servo.FirmwareReady ? "请在上方选择 ESP32 串口并点击连接。"
             : !Tracking.Servo.Ready ? "请接好外部 5V，再勾选供电确认。" : "连接与供电已确认，可以继续。"
-        : SetupStep == 1 ? !Tracking.Servo.TiltCalibrationSaved || Tracking.Servo.TiltCalibrating
+        : SetupStep == 1 ? !Tracking.Servo.HasSavedBounds
             ? "工作边界尚未保存。首次安装时请在高级设置中逐度确认并保存。"
             : "已加载保存的工作边界，安装未变时直接点下一步。"
         : Tracking.FaceAim.Status.StartsWith("未保存", StringComparison.Ordinal) ? Tracking.FaceAim.Status
@@ -57,7 +57,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
     public bool CanAdvanceSetup => CanPrepareRobot && !Tracking.Servo.Busy && !Tracking.Servo.PanMotionBlocked && !Tracking.Servo.TiltMotionBlocked && (SetupStep switch
     {
         0 => Tracking.Servo.FirmwareReady && Tracking.Servo.Ready,
-        1 => !Tracking.Servo.PanMotionBlocked && Tracking.Servo.TiltCalibrationSaved && !Tracking.Servo.TiltCalibrating,
+        1 => Tracking.Servo.HasSavedBounds,
         _ => Tracking.FaceAim.GeometryMode > 0 && Tracking.FaceAim.DirectionsConfirmed
     });
     public bool IsCompanionPage => PageIndex == 0;
@@ -74,7 +74,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
     public string SourceCaption => !Tracking.HasPreview ? "开启摄像头后显示画面"
         : Tracking.IsCameraSource && !Tracking.IsRunning ? "USB 摄像头 · 已停止" : Tracking.SourceLabel;
     public string StopLabel => Tracking.IsFollowing ? "停止跟随" : "停止感知";
-    public bool IsAnyVisionRunning => Tracking.IsRunning || Tracking.CalibrationActive;
+    public bool IsAnyVisionRunning => Tracking.IsRunning || Tracking.IsChangingMode || Tracking.CalibrationActive;
     public bool HasVoiceCommandNotice => VoiceCommandNotice.Length > 0;
     public bool HasNotice => Tracking.HasError || Tracking.HasServoNotice || VoiceCommandNotice.Length > 0;
     public bool CanStartVision => Tracking.CanStart && Tracking.SelectedCamera is not null;
@@ -88,7 +88,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
         : Tracking.CameraFollowSessionHint.Length > 0 ? Tracking.CameraFollowSessionHint
         : !Tracking.Servo.FirmwareReady ? "1 · 选择 ESP32 串口，连接并读状态。"
         : !Tracking.Servo.Ready ? "2 · 确认 5V 供电与机构活动空间。"
-        : !Tracking.Servo.TiltCalibrationSaved || Tracking.Servo.TiltCalibrating ? "3 · 首次使用请校准并保存工作边界。"
+        : !Tracking.Servo.HasSavedBounds ? "3 · 请核对并保存两轴工作边界。"
         : !Tracking.Servo.CanFollow ? Tracking.Servo.FollowReadiness
         : NeedsCameraModel ? "还缺相机角度模型，请点击下方「使用视场角估算并保存」。"
         : !Tracking.FaceAim.DirectionsConfirmed ? "4 · 检查两轴方向，确认并保存跟随设置。"
@@ -122,7 +122,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
             if (target == 3)
             {
                 if (Tracking.Servo.Busy && !Tracking.IsFollowing) return;
-                if (Tracking.IsRunning) await Tracking.StopAsync();
+                if (Tracking.IsRunning || Tracking.IsChangingMode) await Tracking.StopAsync();
                 if (Tracking.Cameras.Count == 0) await Tracking.RefreshCamerasAsync();
             }
             else if (PageIndex == 3 && StopCalibrationAsync is { } stop) await stop();
@@ -198,8 +198,8 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
     [RelayCommand]
     private async Task StopCaptureAsync()
     {
+        await Tracking.StopAsync();
         if (Tracking.CalibrationActive && StopCalibrationAsync is { } stop) await stop();
-        if (Tracking.IsRunning) await Tracking.StopAsync();
     }
 
     internal async Task<string?> HandleVoiceCommandAsync(string text, CancellationToken cancellation)
@@ -209,13 +209,15 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
         string Notice(string message) => VoiceCommandNotice = message;
         if (command == VoiceCommand.StopFollow)
         {
-            if (!Tracking.IsFollowing) return Notice("摄像机跟随当前未开启。");
+            if (!Tracking.IsFollowing && !Tracking.IsChangingMode) return Notice("摄像机跟随当前未开启。");
             await Tracking.StopAsync();
             return Notice("摄像机跟随已关闭。");
         }
         if (command != VoiceCommand.StartFollow) return null;
         if (Tracking.IsFollowing) return Notice("摄像机跟随已开启。");
         if (navigating || Tracking.IsChangingMode) return Notice("正在切换视觉会话，请稍后再说一次。");
+        if (Tracking.IsRunning && (!Tracking.IsCameraSource || !Tracking.IsFace))
+            return Notice(Tracking.CameraFollowSessionHint);
         await NavigateAsync("1");
         cancellation.ThrowIfCancellationRequested();
         if (Tracking.CalibrationActive) return Notice("视觉标定仍在结束，请稍后再试。");
@@ -224,7 +226,6 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
         if (!Tracking.Servo.FirmwareReady && !Tracking.Servo.Busy)
             await Tracking.Servo.InspectCommand.ExecuteAsync(null);
         cancellation.ThrowIfCancellationRequested();
-        Tracking.SourceIndex = 3; Tracking.TargetIndex = 1; Tracking.AlgorithmIndex = 0;
         if (!CanFollow) return Notice("语音命令已识别，跟随尚未就绪。" + PreparationHint);
         StartFollow();
         return Notice("语音命令已提交，正在开启摄像机跟随。");
@@ -236,7 +237,7 @@ public sealed partial class CompanionShellViewModel : ObservableObject, IDisposa
             or nameof(MainViewModel.CanStartFollow) or nameof(MainViewModel.CanStartCameraFollow) or nameof(MainViewModel.CameraFollowSessionHint) or nameof(MainViewModel.SourceLabel) or nameof(MainViewModel.HasPreview)
             or nameof(MainViewModel.ExpressionEnabled) or nameof(MainViewModel.HasError) or nameof(MainViewModel.HasServoNotice)
             or nameof(MainViewModel.IsChangingMode) or nameof(ServoViewModel.CanControl) or nameof(ServoViewModel.FirmwareReady)
-            or nameof(ServoViewModel.CanFollow) or nameof(ServoViewModel.Ready) or nameof(ServoViewModel.TiltCalibrationSaved)
+            or nameof(ServoViewModel.CanFollow) or nameof(ServoViewModel.Ready) or nameof(ServoViewModel.HasSavedBounds)
             or nameof(ServoViewModel.TiltCalibrating) or nameof(ServoViewModel.PanMotionBlocked) or nameof(ServoViewModel.TiltMotionBlocked) or nameof(ServoViewModel.FollowReadiness) or nameof(ServoViewModel.Busy)
             or nameof(FaceAimViewModel.GeometryMode) or nameof(FaceAimViewModel.DirectionsConfirmed) or nameof(FaceAimViewModel.Status))) return;
         RefreshStatus();

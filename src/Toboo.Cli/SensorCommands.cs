@@ -17,12 +17,17 @@ internal static class SensorCommands
         if (!synthetic && !values.ContainsKey("--input")) throw new ArgumentException("replay requires --input.");
         var directory = Path.GetFullPath(values.GetValueOrDefault("--out", "artifacts/sensors-" + args[0]));
         var output = Path.Combine(directory, "events.jsonl");
+        var fusionPath = Path.Combine(directory, "fusion.jsonl");
+        var summaryPath = Path.Combine(directory, "run.json");
         var input = synthetic ? null : Path.GetFullPath(values["--input"]);
-        if (string.Equals(input, output, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Input cannot be overwritten.");
+        if (input is not null && new[] { output, fusionPath, summaryPath }.Contains(input, StringComparer.OrdinalIgnoreCase))
+            throw new ArgumentException("Input cannot be overwritten.");
+        // Read() enumerates lazily. Keep the input open without write sharing before creating any output.
+        using var inputGuard = input is null ? null : File.OpenRead(input);
         var events = synthetic ? SensorExperiment.Demo() : SensorExperiment.Read(input!);
         Directory.CreateDirectory(directory);
         using var raw = new StreamWriter(output);
-        using var results = new StreamWriter(Path.Combine(directory, "fusion.jsonl"));
+        using var results = new StreamWriter(fusionPath);
         var telemetry = new SensorTelemetry();
         var fusion = new CompanionFusionPreview();
         var states = new HashSet<CompanionState>();
@@ -39,7 +44,7 @@ internal static class SensorCommands
             thresholds = "preliminary-unvalidated", records = count, telemetry.Rejected, telemetry.MissingPackets,
             states = states.Select(s => s.ToString()).ToArray() };
         var json = JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(Path.Combine(directory, "run.json"), json);
+        File.WriteAllText(summaryPath, json);
         Console.WriteLine(json);
         return 0;
     }

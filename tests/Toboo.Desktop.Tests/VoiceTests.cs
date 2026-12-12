@@ -63,6 +63,39 @@ public sealed partial class VoiceTests
         store.Save(1, true, review, "fixture-key");
         return store;
     }
+
+    [AvaloniaFact]
+    public void FailedKeyRemovalDisablesCloudAndAnOrdinarySaveRetriesRemoval()
+    {
+        var directory = Directory.CreateTempSubdirectory("toboo-key-test-");
+        var file = Path.Combine(directory.FullName, "voice.local.json");
+        try
+        {
+            var store = new SpeechRecognitionStore(file, bytes => bytes, bytes => bytes);
+            store.Save(1, true, true, "fixture-key", correctWakeText: true);
+            using var chat = Chat(new TobooChatTests.FakeClient());
+            using var voice = new VoiceViewModel(chat, new Speech(), recognitionStore: store, cloudSpeech: new CloudSpeech());
+            File.Delete(file);
+            Directory.CreateDirectory(file); // A directory cannot be atomically replaced with a settings file.
+            voice.ClearSpeechKeyCommand.Execute(null);
+            Assert.Contains("请重试", voice.VoiceSettingsStatus);
+            Assert.False(voice.HasCloudKey);
+            Assert.False(voice.CorrectWakeTranscript);
+            Assert.True(voice.CanClearSpeechKey);
+            Directory.Delete(file);
+            voice.SaveRecognitionSettingsCommand.Execute(null);
+            Assert.False(voice.HasCloudKey);
+            Assert.False(voice.CanClearSpeechKey);
+            Assert.Null(store.Current.ProtectedKey);
+            Assert.False(store.Current.CorrectWakeText);
+        }
+        finally
+        {
+            if (Directory.Exists(file)) Directory.Delete(file);
+            else File.Delete(file);
+            directory.Delete();
+        }
+    }
     [AvaloniaTheory]
     [InlineData("今天心晴不错", "今天心情不错", "今天心情不错")]
     [InlineData("不要打开摄像机跟随", "打开摄像机跟随", "不要打开摄像机跟随")]
@@ -90,21 +123,49 @@ public sealed partial class VoiceTests
         Assert.Equal(0, speech.PcmCalls);
         Assert.False(chat.VoiceInputActive);
     }
-    [AvaloniaFact]
-    public async Task CorrectedTrackingCommandExecutesWithReviewDisabledWhenOriginalMatchesIntent()
+    [AvaloniaTheory]
+    [InlineData("打开摄像机跟水", "打开摄像机跟随")]
+    [InlineData("开始跟读", "开始跟随")]
+    [InlineData("打开跟随吗？", "打开跟随")]
+    public async Task CorrectionCannotStartTrackingEvenWithReviewDisabled(string original, string corrected)
     {
-        using var chat = Chat(new TobooChatTests.FakeClient());
+        var client = new TobooChatTests.FakeClient();
+        using var chat = Chat(client);
         var cloud = new CloudSpeech();
         using var voice = new VoiceViewModel(chat, new Speech(), new Microphone(), CloudOptions(review: false), cloud);
         var commands = 0;
-        voice.LocalCommandHandler = (text, _) => { if (text == "打开摄像机跟随") commands++; return Task.FromResult<string?>(null); };
+        voice.LocalCommandHandler = (_, _) => { commands++; return Task.FromResult<string?>(null); };
         await chat.ConnectAsync(); await voice.InitializeAsync();
         voice.MicrophoneSourceIndex = 1; voice.MicrophonePort = "COM-test";
         var recording = voice.BeginListeningAsync(); voice.FinishListening();
-        cloud.Transcript.SetResult("打开摄像机跟水"); cloud.Correction.SetResult("打开摄像机跟随");
+        cloud.Transcript.SetResult(original); cloud.Correction.SetResult(corrected);
         await recording;
-        Assert.Equal(1, commands);
-        Assert.Empty(chat.Draft);
+        Assert.Equal(0, commands);
+        Assert.Equal(0, client.Sends);
+        Assert.Equal(original, voice.OriginalTranscript);
+        Assert.NotEqual(corrected, chat.Draft);
+    }
+    [AvaloniaTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InvalidCorrectionKeepsTheSuccessfulTranscriptionForReview(bool connected)
+    {
+        var client = new TobooChatTests.FakeClient();
+        using var chat = Chat(client);
+        var cloud = new CloudSpeech();
+        using var voice = new VoiceViewModel(chat, new Speech(), new Microphone(), CloudOptions(review: false), cloud);
+        voice.LocalCommandHandler = (_, _) => throw new InvalidOperationException("Unexpected command.");
+        if (connected) await chat.ConnectAsync();
+        await voice.InitializeAsync();
+        voice.MicrophoneSourceIndex = 1; voice.MicrophonePort = "COM-test";
+        var recording = voice.BeginListeningAsync(); voice.FinishListening();
+        cloud.Transcript.SetResult("能提醒我三点出门吗？");
+        cloud.Correction.SetException(new InvalidDataException("incomplete"));
+        await recording;
+        Assert.Equal("能提醒我三点出门吗？", chat.Draft);
+        Assert.Contains("核对", voice.Status);
+        Assert.Equal(0, client.Sends);
+        Assert.Equal(1, cloud.Corrections);
     }
     [AvaloniaFact]
     public async Task CancelledCloudRecognitionCannotFillDraftOrTriggerCommands()

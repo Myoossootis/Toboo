@@ -55,12 +55,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public bool HasMessages => Messages.Count > 0;
     public bool HasError => Error.Length > 0;
     public bool HasPending => state.Pending is not null;
-    public bool CanConnect => !IsBusy && !closing && !VoiceInputActive;
-    public bool CanSend => IsConnected && !IsBusy && !RemoteRunning && !HasPending && !closing && !VoiceInputActive && SelectedModel is not null && Draft.Trim().Length > 0 && Draft.Length <= 4000;
+    public bool CanConnect => !IsBusy && !IsStopping && !closing && !VoiceInputActive;
+    public bool CanSend => CanChoose && SelectedModel is not null && Draft.Trim().Length > 0 && Draft.Length <= 4000;
     public bool CanEditDraft => !VoiceInputActive && (IsConnected || Draft.Length > 0);
-    public bool CanRetry => IsConnected && HasPending && !IsBusy && !closing && !VoiceInputActive;
+    public bool CanRetry => IsConnected && HasPending && CanConnect && !RemoteRunning;
     public bool CanStop => !IsStopping && !closing && sessionId is not null && currentRequestId is not null && (RemoteRunning || HasPending || IsBusy);
-    public bool CanChoose => IsConnected && !IsBusy && !RemoteRunning && !HasPending && !closing && !VoiceInputActive;
+    public bool CanChoose => IsConnected && CanConnect && !RemoteRunning && !HasPending;
     public bool CanOpen => CanChoose && SelectedSession is not null;
     public bool CanLoadOlder => CanChoose && HasMore;
     public string SessionTitle => sessionId is null ? "新对话" : Sessions.FirstOrDefault(s => s.Id == sessionId)?.Title ?? "toboo 独立会话";
@@ -117,7 +117,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private void Failed(Exception error)
     {
         Error = error is ChatConnectionException chat ? chat.Message : "对话操作失败，请重新连接后检查。";
-        if (error is not ChatConnectionException { Code: not ("CONNECTION" or "PROTOCOL") }) IsConnected = false;
+        if (error is not ChatConnectionException { Code: not ("CONNECTION" or "PROTOCOL" or "STORAGE" or "LOCAL_STATE" or "CLOSED") })
+        {
+            IsConnected = false;
+            ConnectionStatus = "连接中断 · 可重新连接核对";
+        }
     }
     [RelayCommand(CanExecute = nameof(CanConnect))]
     public async Task ConnectAsync()
@@ -136,6 +140,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 currentRequestId = state.Pending?.RequestId;
             }
             var status = await client.CallAsync<ChatStatus>(new { action = "status" }, lifetime.Token);
+            if (status.StorageFailed)
+                throw new ChatConnectionException("Harness 无法保存聊天记录。请检查磁盘和目录权限，重启 Harness 后重新连接。", "STORAGE");
             if (status.Service != "toboo-chat" || status.Protocol != 1 || status.Version != "1.0.2" || !status.Compatible || status.Tools || status.Isolation != "owned-transcripts-direct-llm")
                 throw new ChatConnectionException("桥接版本或隔离能力不兼容。安装更新后请完全退出并重启 Harness，再重新连接。", "PROTOCOL");
             var catalog = await client.CallAsync<ChatCatalog>(new { action = "models" }, lifetime.Token);
@@ -154,7 +160,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (sessionId is not null)
             {
                 try { await RefreshAsync(reset: true); }
-                catch (ChatConnectionException error) when (error.Code == "NOT_FOUND" && HasPending) { RemoteRunning = false; }
+                catch (ChatConnectionException error) when (error.Code == "NOT_FOUND" && HasPending)
+                { RemoteRunning = false; currentRequestId = state.Pending?.RequestId; }
             }
             ConnectionStatus = Models.Count == 0 ? "已连接 · 请在 Harness 配置模型" : "Harness 已连接";
             if (catalog.Failures > 0) Error = "部分模型目录暂不可用，可使用当前列表中的模型。";
@@ -185,15 +192,52 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await SubmitPendingAsync();
     }
     [RelayCommand(CanExecute = nameof(CanRetry))]
-    private Task RetryAsync() => SubmitPendingAsync();
+    private Task RetryAsync() => CanRetry ? SubmitPendingAsync() : Task.CompletedTask;
+
+    private void ReleasePending(ChatSendRequest request, bool missingSession = false)
+    {
+        if (state.Pending?.RequestId != request.RequestId) return;
+        // Keep the draft, including edits made while waiting for the bridge.
+        Persist(state with { Pending = null, SessionId = missingSession ? null : state.SessionId });
+        if (currentRequestId == request.RequestId) currentRequestId = null;
+        if (missingSession)
+        {
+            sessionId = null; revision = -1; replyCompletedAt = null;
+            turns.Clear(); turnOrder.Clear(); Messages.Clear(); HasMore = false; SelectedSession = null;
+            OnPropertyChanged(nameof(HasMessages));
+        }
+        RefreshCommands();
+    }
+
+    private async Task EnsureSessionAsync(ChatSendRequest request)
+    {
+        try { await client.CallAsync<System.Text.Json.JsonElement>(new { action = "new", sessionId = request.SessionId }, lifetime.Token); }
+        catch (ChatConnectionException error) when (error.Code == "LIMIT")
+        {
+            // The bridge checks for an existing session before enforcing the session cap.
+            ReleasePending(request, missingSession: true);
+            throw;
+        }
+    }
+
     private async Task SubmitPendingAsync()
     {
         if (state.Pending is not { } request || closing) return;
         IsBusy = true; Error = "";
         try
         {
-            await client.CallAsync<System.Text.Json.JsonElement>(new { action = "new", sessionId = request.SessionId }, lifetime.Token);
-            var accepted = await client.CallAsync<ChatAcknowledgement>(request, lifetime.Token);
+            await EnsureSessionAsync(request);
+            if (closing || IsStopping || state.Pending?.RequestId != request.RequestId) return;
+            ChatAcknowledgement accepted;
+            try { accepted = await client.CallAsync<ChatAcknowledgement>(request, lifetime.Token); }
+            catch (ChatConnectionException error) when (error.Code is "CANCELLED" or "LIMIT" or "BUSY" or "TOO_LARGE"
+                or "INVALID_MODEL" or "INVALID_TEXT" or "INVALID_STYLE" or "INVALID_EXPRESSION" or "INVALID_REQUEST")
+            {
+                // Only explicit pre-admission rejections can discard the UUID. Transport and storage failures cannot.
+                ReleasePending(request);
+                throw;
+            }
+            if (closing || state.Pending?.RequestId != request.RequestId) return;
             if (!accepted.Accepted || accepted.RequestId != request.RequestId) throw new ChatConnectionException("发送确认不匹配，请重新连接检查。", "PROTOCOL");
             Persist(state with { Pending = null });
             if (Draft == request.Text) Draft = "";
@@ -202,16 +246,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Updated?.Invoke(true);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            if (error is ChatConnectionException { Code: "CANCELLED" }) Persist(state with { Pending = null });
-            Failed(error);
-        }
+        catch (Exception error) { Failed(error); }
         finally { IsBusy = false; }
     }
     private async void Tick(object? sender, EventArgs args)
     {
-        if (disposed || closing || polling || IsBusy || !IsConnected || !RemoteRunning) return;
+        if (disposed || closing || polling || IsBusy || IsStopping || !IsConnected || !RemoteRunning) return;
         polling = true;
         try { await RefreshAsync(); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -223,7 +263,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (sessionId is null) return;
         var id = sessionId;
         var view = await client.CallAsync<ChatView>(new { action = "view", sessionId = id, revision = reset ? -1 : revision }, lifetime.Token);
-        if (closing || id != sessionId || view.NotModified) return;
+        if (closing || id != sessionId || view.NotModified || !reset && view.Revision < revision) return;
         if (view.SessionId != id || view.Turns is null) throw new ChatConnectionException("会话回复不匹配。", "PROTOCOL");
         if (reset) { turns.Clear(); turnOrder.Clear(); Messages.Clear(); before = view.Before; }
         else before = turns.Count == 0 ? view.Before : Math.Min(before, view.Before);
@@ -270,12 +310,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public async Task StopAsync()
     {
         if (!CanStop || sessionId is null || currentRequestId is null) return;
+        var id = sessionId;
+        var pending = state.Pending;
+        var requestId = pending?.RequestId ?? currentRequestId;
         IsStopping = true; Error = "";
         try
         {
-            if (HasPending) await client.CallAsync<System.Text.Json.JsonElement>(new { action = "new", sessionId }, lifetime.Token);
-            await client.CallAsync<System.Text.Json.JsonElement>(new { action = "stop", sessionId, requestId = currentRequestId }, lifetime.Token);
-            if (HasPending) Persist(state with { Pending = null });
+            if (pending is not null) await EnsureSessionAsync(pending);
+            var result = await client.CallAsync<System.Text.Json.JsonElement>(new { action = "stop", sessionId = id, requestId }, lifetime.Token);
+            if (closing || id != sessionId) return;
+            if (!result.TryGetProperty("stopped", out var stopped) || stopped.ValueKind != System.Text.Json.JsonValueKind.True)
+                throw new ChatConnectionException("停止确认不匹配，请重新连接核对。", "PROTOCOL");
+            if (pending is not null) ReleasePending(pending);
             await RefreshAsync();
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }

@@ -82,6 +82,7 @@ public sealed class DeepSeekSpeechTests
             Assert.False(body.RootElement.TryGetProperty("tools", out _));
             Assert.Equal("disabled", body.RootElement.GetProperty("thinking").GetProperty("type").GetString());
             var user = body.RootElement.GetProperty("messages")[1].GetProperty("content").GetString();
+            Assert.Contains("不要打开摄像机根随", user);
             using var payload = JsonDocument.Parse(user!);
             Assert.Equal("不要打开摄像机根随", payload.RootElement.GetProperty("transcript").GetString());
             return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new { choices = new[] { new { finish_reason = "stop", message = new { content = "{\"text\":\"不要打开摄像机跟随\"}" } } } })) };
@@ -94,10 +95,56 @@ public sealed class DeepSeekSpeechTests
     [InlineData("转动5度", "转动50度", false)]
     [InlineData("转动-5度", "转动5度", false)]
     [InlineData("转动+5度", "转动-5度", false)]
+    [InlineData("请提醒我三点出门", "请提醒我五点出门", false)]
+    [InlineData("请明天下午三点半提醒我", "请明天上午三点半提醒我", false)]
+    [InlineData("需要五十厘米", "需要五十毫米", false)]
+    [InlineData("请帮我预约12:30", "请帮我预约13:30", false)]
+    [InlineData("今天吃饭", "我想睡觉", false)]
+    [InlineData("我今天只想喝茶不想喝酒", "我今天只想喝酒不想喝茶", false)]
+    [InlineData("明天提醒我交三美元", "明天提醒我交三欧元", false)]
+    [InlineData("金额为1.5万元", "金额为15万元", false)]
+    [InlineData("每月的预算是5%", "每月的预算是5", false)]
+    [InlineData("明天买三、五个", "明天买三五个", false)]
+    [InlineData("不，可以打开", "不可以打开", false)]
+    [InlineData("今天有空吗？", "今天有空吗。", false)]
+    [InlineData("打开摄像机跟随吗？", "打开摄像机跟随。", false)]
+    [InlineData("请浪读水调歌头", "请朗读《水调歌头》。", true)]
     [InlineData("不要打开摄像机根随", "不要打开摄像机跟随", true)]
     [InlineData("今天心晴不错", "今天心情不错", true)]
     public void CorrectionPreservesNegationAndNumbers(string original, string corrected, bool accepted)
         => Assert.Equal(accepted, TranscriptCorrection.IsConservative(original, corrected));
+
+    [Theory]
+    [InlineData("{\"Source\":2}")]
+    [InlineData("{\"Engine\":-1}")]
+    [InlineData(null)]
+    public void InvalidSettingsFallBackToLocalWithoutOverwritingTheFile(string? settings)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"voice-{Guid.NewGuid():N}.json");
+        settings ??= new string(' ', 16385) + "{}";
+        try
+        {
+            File.WriteAllText(path, settings);
+            var store = new SpeechRecognitionStore(path);
+            Assert.NotNull(store.LoadError);
+            Assert.Equal(new SpeechRecognitionOptions(), store.Current);
+            Assert.Equal(settings, File.ReadAllText(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData("{\"choices\":[{\"finish_reason\":\"length\"}]}")]
+    [InlineData("{\"choices\":[]}")]
+    [InlineData("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{}}]}")]
+    public async Task IncompleteCorrectionIsRejectedWithoutRetry(string response)
+    {
+        var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StringContent(response) }));
+        using var client = new DeepSeekSpeechClient(handler);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.CorrectAsync("你好", "fixture-key", default));
+        Assert.Equal(1, handler.Calls);
+    }
 
     [Fact]
     public void CredentialsAreEncryptedRoundTripAndCorruptionDoesNotBreakStartup()

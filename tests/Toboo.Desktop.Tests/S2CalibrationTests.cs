@@ -9,6 +9,85 @@ namespace Toboo.Desktop.Tests;
 public sealed class S2CalibrationTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EditingEitherPanLimitRequiresANewSaveBeforePanMotion(bool changeMinimum)
+    {
+        var file = TemporaryFile();
+        var commands = new List<string[]>();
+        try
+        {
+            var model = new ServoViewModel((arguments, _) =>
+            {
+                var args = arguments.ToArray();
+                commands.Add(args);
+                return Task.FromResult(args.Contains("nudge")
+                    ? Report(91, 68, new { axis = "S1", from = 90, to = 91, uart_frames_sent = 1 })
+                    : Report(90, 68));
+            }, file, () => ["COM6"]) { Ready = true, PanMin = 80, PanMax = 100 };
+            model.SaveCalibrationCommand.Execute(null);
+            await model.InspectCommand.ExecuteAsync(null);
+            model.SweepReady = true;
+            Assert.True(model.CanPattern);
+            if (changeMinimum) model.PanMin = 70;
+            else model.PanMax = 110;
+            Assert.False(model.HasSavedBounds);
+            Assert.False(model.SweepReady);
+            Assert.False(model.CanPanUp);
+            Assert.False(model.CanPanDown);
+            Assert.False(model.CanCalibratedMotion);
+            Assert.False(model.ReserveFollow());
+            await model.PanDownCommand.ExecuteAsync(null);
+            await model.HomeCommand.ExecuteAsync(null);
+            Assert.Single(commands);
+
+            model.SaveCalibrationCommand.Execute(null);
+            Assert.True(model.CanFollow);
+            Assert.False(model.CanPattern);
+            await model.PanUpCommand.ExecuteAsync(null);
+            var nudge = Assert.Single(commands, args => args.Contains("nudge"));
+            Assert.Equal(changeMinimum ? "70" : "80", nudge[Array.IndexOf(nudge, "--left") + 1]);
+            Assert.Equal(changeMinimum ? "100" : "110", nudge[Array.IndexOf(nudge, "--right") + 1]);
+
+            model.PanMin = 65;
+            model.BeginTiltCalibrationCommand.Execute(null);
+            var restored = new ServoViewModel((_, _) => Task.FromResult(Report(91, 68)), file, () => ["COM6"])
+                { Ready = true };
+            await restored.InspectCommand.ExecuteAsync(null);
+            Assert.True(restored.TiltCalibrating);
+            Assert.False(restored.CanPanUp);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData(29, 175, 90)]
+    [InlineData(30, 176, 90)]
+    [InlineData(80, 80, 80)]
+    [InlineData(80, 100, 101)]
+    public async Task InvalidSavedPanSettingsNeverAuthorizeDefaultBounds(int floor, int ceiling, int center)
+    {
+        var file = TemporaryFile();
+        try
+        {
+            File.WriteAllText(file, JsonSerializer.Serialize(new
+            {
+                PanFloor = floor, PanCeiling = ceiling, PanCenter = center,
+                TiltFloor = 45, TiltCeiling = 90, TiltProfile = ServoViewModel.TiltProfileId, TiltConfirmed = true
+            }));
+            var model = new ServoViewModel((_, _) => Task.FromResult(Report(90, 68)), file, () => ["COM6"])
+                { Ready = true };
+            await model.InspectCommand.ExecuteAsync(null);
+            Assert.False(model.HasSavedBounds);
+            Assert.False(model.CanCalibratedMotion);
+            Assert.False(model.CanPanDown);
+            Assert.False(model.CanTiltUp);
+            Assert.False(model.ReserveFollow());
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
     [InlineData(90)]
     [InlineData(95)]
     public async Task ExplicitPanCenterIsUsedByHomeAndSurvivesCalibrationSave(int center)

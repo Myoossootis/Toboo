@@ -19,6 +19,8 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
     private readonly IDeepSeekSpeech cloudSpeech;
     private readonly bool ownsCloudSpeech;
     private string? cloudApiKey;
+    private bool clearKeyPending;
+    private bool wakeCorrectionApproved;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private CancellationTokenSource? input, output;
     private Task speakingTask = Task.CompletedTask;
@@ -58,10 +60,11 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string audioDiagnostics = "";
     public bool IsCloudModule => ModuleRecognizerIndex == 1;
     public bool HasCloudKey => !string.IsNullOrWhiteSpace(cloudApiKey);
+    public bool CanClearSpeechKey => !string.IsNullOrEmpty(recognitionStore.Current.ProtectedKey);
     public bool HasTranscript => OriginalTranscript.Length > 0;
     public bool IsI2sMicrophone => MicrophoneSourceIndex == 1;
     public bool CanConfigureMicrophone => !CanStop && !Initializing;
-    public bool CanRecord => !disposed && CanListen && input is null && !IsListening && !chat.IsBusy
+    public bool CanRecord => !disposed && CanListen && input is null && !IsListening && !chat.IsBusy && !chat.IsStopping
         && !chat.RemoteRunning && !chat.HasPending && (localCommandHandler is not null || chat.IsConnected && chat.SelectedModel is not null)
         && string.IsNullOrWhiteSpace(chat.Draft)
         && (!IsI2sMicrophone || !string.IsNullOrWhiteSpace(MicrophonePort));
@@ -97,7 +100,7 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
         moduleRecognizerIndex = this.recognitionStore.Current.Engine;
         microphoneSourceIndex = this.recognitionStore.Current.Source;
         correctTranscript = this.recognitionStore.Current.CorrectText;
-        correctWakeTranscript = this.recognitionStore.Current.CorrectWakeText;
+        wakeCorrectionApproved = correctWakeTranscript = this.recognitionStore.Current.CorrectWakeText;
         reviewTranscript = this.recognitionStore.Current.ReviewText;
         if (this.recognitionStore.LoadError is { } loadError) voiceSettingsStatus = loadError;
         try { cloudApiKey = this.recognitionStore.ReadKey(); }
@@ -131,16 +134,27 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
         ApplyInputCapabilities(); Refresh();
     }
     partial void OnReviewTranscriptChanged(bool value) => Refresh();
+    partial void OnCorrectWakeTranscriptChanged(bool value)
+    {
+        // Revocation takes effect even if saving fails. Re-enabling needs a successful save.
+        wakeCorrectionApproved = false;
+        VoiceSettingsStatus = value ? "保存语音设置后，连续语音才会使用 DeepSeek 纠错。"
+            : "已停止连续语音纠错。请保存设置，让下次启动也保持关闭。";
+    }
     partial void OnOriginalTranscriptChanged(string value) => OnPropertyChanged(nameof(HasTranscript));
     [RelayCommand(CanExecute = nameof(CanConfigureMicrophone))]
     private void SaveRecognitionSettings()
     {
         try
         {
+            var newKey = string.IsNullOrWhiteSpace(ApiKeyDraft) ? null : ApiKeyDraft;
             recognitionStore.Save(ModuleRecognizerIndex, CorrectTranscript, ReviewTranscript,
-                string.IsNullOrWhiteSpace(ApiKeyDraft) ? null : ApiKeyDraft, source: MicrophoneSourceIndex,
+                newKey, clearKey: clearKeyPending && newKey is null, source: MicrophoneSourceIndex,
                 port: MicrophonePort, correctWakeText: CorrectWakeTranscript);
+            clearKeyPending = false;
+            OnPropertyChanged(nameof(CanClearSpeechKey));
             cloudApiKey = recognitionStore.ReadKey(); ApiKeyDraft = "";
+            wakeCorrectionApproved = recognitionStore.Current.CorrectWakeText;
             VoiceSettingsStatus = HasCloudKey ? "语音设置已保存，密钥由本机 Windows 账户加密。" : "语音设置已保存；DeepSeek 模式仍需配置 API Key。";
             OnPropertyChanged(nameof(HasCloudKey)); ApplyInputCapabilities(); Refresh();
         }
@@ -150,15 +164,20 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
     [RelayCommand(CanExecute = nameof(CanConfigureMicrophone))]
     private void ClearSpeechKey()
     {
+        cloudApiKey = null;
+        ApiKeyDraft = "";
+        CorrectWakeTranscript = false;
+        clearKeyPending = true;
         try
         {
-            recognitionStore.Save(ModuleRecognizerIndex, CorrectTranscript, ReviewTranscript, clearKey: true);
-            cloudApiKey = null; ApiKeyDraft = "";
+            recognitionStore.Save(ModuleRecognizerIndex, CorrectTranscript, ReviewTranscript, clearKey: true, correctWakeText: false);
+            clearKeyPending = false;
             VoiceSettingsStatus = "已清除本机保存的 DeepSeek 语音密钥。";
-            OnPropertyChanged(nameof(HasCloudKey)); ApplyInputCapabilities(); Refresh();
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        { VoiceSettingsStatus = "无法清除密钥：" + error.Message; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        { VoiceSettingsStatus = "本次运行已停用密钥。磁盘中的密钥仍在，请重试清除。" + error.Message; }
+        OnPropertyChanged(nameof(CanClearSpeechKey));
+        OnPropertyChanged(nameof(HasCloudKey)); ApplyInputCapabilities(); Refresh();
     }
     [RelayCommand]
     private void RefreshMicrophonePorts()
@@ -295,7 +314,7 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
             {
                 var voiceCommand = VoiceCommands.Match(original);
                 if (TryHandleVoiceSessionCommand(voiceCommand)) return;
-                if (localCommandHandler is not null)
+                if (voiceCommand != VoiceCommand.None && localCommandHandler is not null)
                 {
                     var result = await localCommandHandler(original, operation.Token);
                     operation.Token.ThrowIfCancellationRequested();
@@ -315,12 +334,13 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
                     Status = "识别完成，正在校正明显错字…";
                     var corrected = await cloudSpeech.CorrectAsync(text, key ?? "", operation.Token);
                     operation.Token.ThrowIfCancellationRequested();
-                    if (TranscriptCorrection.IsConservative(text, corrected)) text = corrected.Trim();
-                    else correctionNotice = "纠错建议改变了数字、否定词或改动过大，已保留原文。";
+                    if (TranscriptCorrection.IsConservative(original, corrected)) text = corrected.Trim();
+                    else correctionNotice = "纠错建议可能改变原意，已保留原文。";
                 }
                 catch (OperationCanceledException) { throw; }
-                catch (Exception error) when (error is IOException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException)
+                catch (Exception error) when (IsCorrectionFailure(error))
                 { correctionNotice = "纠错未完成，已保留识别原文。"; }
+                if (correctionNotice.Length > 0) text = original;
             }
             operation.Token.ThrowIfCancellationRequested();
             CorrectedTranscript = text;
@@ -339,7 +359,7 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
                 }
                 return;
             }
-            if (!chat.IsConnected)
+            if (!chat.IsConnected && !review && correctionNotice.Length == 0)
             {
                 Status = "未匹配本地语音命令；识别文字已保留在语音详情中。连接 Harness 后可语音对话。";
                 return;
@@ -376,6 +396,9 @@ public sealed partial class VoiceViewModel : ObservableObject, IDisposable
             operation.Dispose();
         }
     }
+
+    private static bool IsCorrectionFailure(Exception error) =>
+        error is IOException or InvalidDataException or InvalidOperationException or System.Text.Json.JsonException or TimeoutException;
 
     public void FinishListening()
     {

@@ -6,12 +6,13 @@ namespace Toboo.Desktop.Services;
 internal static class DepthPreviewWorker
 {
     internal static async Task RunAsync(LatestFrameBuffer buffer,
-        Func<DepthPreviewFrame, TimeSpan, Task> present, Action<string> failed, CancellationToken cancellation)
+        Func<DepthPreviewFrame, TimeSpan, Task> present, Action<string> failed, CancellationToken cancellation,
+        string? modelPath = null)
     {
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            using var model = new RelativeDepthPreview();
+            using var model = new RelativeDepthPreview(modelPath);
             while (!cancellation.IsCancellationRequested)
             {
                 using var frame = buffer.Take();
@@ -23,7 +24,8 @@ internal static class DepthPreviewWorker
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        catch (Exception error) when (error is IOException or OpenCvSharp.OpenCVException or ArgumentException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
+            or OpenCvSharp.OpenCVException or ArgumentException)
         { if (!cancellation.IsCancellationRequested) failed(error.Message); }
     }
 }

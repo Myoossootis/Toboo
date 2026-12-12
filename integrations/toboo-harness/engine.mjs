@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const PROTOCOL = 1;
@@ -113,22 +113,43 @@ export class ChatEngine {
                         || typeof t.reply !== 'string' || t.reply.length > LIMITS.reply || !['running', 'cancelling', 'completed', 'truncated', 'cancelled', 'interrupted', 'failed'].includes(t.state))) throw Error();
             } catch { fail('STORAGE', '聊天记录格式不兼容或损坏，请检查 toboo 的独立记录目录。'); }
             if (this.sessions.size >= LIMITS.sessions) fail('STORAGE', '独立会话数量超过支持上限。');
-            this.sessions.set(session.id, session);
+            const revision = session.revision;
             for (const turn of session.turns) if (!terminal(turn.state)) {
                 turn.state = 'interrupted'; turn.error = { code: 'INTERRUPTED', message: PUBLIC_ERRORS.INTERRUPTED }; session.revision++;
             }
-            await this.persist(session);
+            if (session.revision !== revision) await this.commit(session);
+            this.sessions.set(session.id, session);
         }
     }
-    mutate(work) {
-        const operation = this.lock.then(work);
+    mutate(work, { duringShutdown = false } = {}) {
+        const operation = this.lock.then(() => {
+            // An earlier writer may have failed or shutdown may have begun while this request waited.
+            if (this.storageFailed) fail('STORAGE', PUBLIC_ERRORS.STORAGE);
+            if (this.closed && !duringShutdown) fail('CLOSED', '桥接正在关闭。');
+            return work();
+        });
         this.lock = operation.catch(() => {}); return operation;
     }
     async persist(session) {
+        const path = join(this.directory, session.id + '.json');
+        const temporary = path + '.' + randomUUID() + '.tmp';
         try {
-            const path = join(this.directory, session.id + '.json');
-            await writeFile(path + '.tmp', JSON.stringify(session), { mode: 0o600 }); await rename(path + '.tmp', path);
-        } catch { this.storageFailed = true; fail('STORAGE', PUBLIC_ERRORS.STORAGE); }
+            await writeFile(temporary, JSON.stringify(session), { mode: 0o600, flag: 'wx' });
+            await rename(temporary, path);
+        } catch (error) {
+            if (error.code !== 'EEXIST') await rm(temporary, { force: true });
+            throw error;
+        }
+    }
+    async commit(session, changes = {}) {
+        // Admission, cancellation and final state must become observable only after the atomic rename.
+        try { await this.persist({ ...session, ...changes }); }
+        catch {
+            this.storageFailed = true;
+            for (const job of this.jobs.values()) job.abort.abort('storage');
+            fail('STORAGE', PUBLIC_ERRORS.STORAGE);
+        }
+        Object.assign(session, changes);
     }
     compatible() { return ['stream', 'listProviders', 'listModels'].every(method => typeof this.llm?.[method] === 'function'); }
     async models() {
@@ -152,7 +173,7 @@ export class ChatEngine {
         if (this.closed) fail('CLOSED', '桥接正在关闭。');
         if (body?.action === 'status') {
             assertKeys(body, ['action']);
-            return { service: 'toboo-chat', protocol: PROTOCOL, version: '1.0.2', compatible: this.compatible() && !this.storageFailed,
+            return { service: 'toboo-chat', protocol: PROTOCOL, version: '1.0.2', compatible: this.compatible() && !this.storageFailed, storageFailed: this.storageFailed,
                 isolation: 'owned-transcripts-direct-llm', tools: false, limits: LIMITS };
         }
         if (!this.compatible()) fail('INCOMPATIBLE', 'Harness 模型接口不兼容，请更新桥接。');
@@ -163,13 +184,12 @@ export class ChatEngine {
             return { items: [...this.sessions.values()].sort((a,b) => b.updatedAt - a.updatedAt).map(s => ({ id: s.id, title: s.turns[0]?.text.slice(0,40) || '新对话', updatedAt: s.updatedAt })) };
         });
         if (body.action === 'new') return this.mutate(async () => {
-            if (this.closed) fail('CLOSED', '桥接正在关闭。');
             assertKeys(body, ['action', 'sessionId']);
             if (!uuid(body.sessionId)) fail('INVALID_ID', '会话标识无效。');
             if (!this.sessions.has(body.sessionId)) {
                 if (this.sessions.size >= LIMITS.sessions) fail('LIMIT', '已达到100个会话上限，请在本机管理记录后继续。');
                 const session = { schema: 1, id: body.sessionId, turns: [], cancelledRequests: [], revision: 0, updatedAt: Date.now() };
-                await this.persist(session); this.sessions.set(session.id, session);
+                await this.commit(session); this.sessions.set(session.id, session);
             }
             return { sessionId: body.sessionId };
         });
@@ -187,7 +207,6 @@ export class ChatEngine {
         if (body.action === 'send') {
             body = validateSend(body);
             return this.mutate(async () => {
-                if (this.closed) fail('CLOSED', '桥接正在关闭。');
                 const session = this.owned(body.sessionId), hash = fingerprint(body);
                 if (session.cancelledRequests?.includes(body.requestId)) fail('CANCELLED', '该请求已停止，请重新发送新的消息。');
                 const existing = session.turns.find(t => t.requestId === body.requestId);
@@ -206,11 +225,9 @@ export class ChatEngine {
                 const effective = { ...body, expression: cueAge >= -50 && cueAge <= 500 ? body.expression : null };
                 const turn = { requestId: body.requestId, hash, text: body.text, reply: '', provider: body.provider, model: body.model,
                     style: body.style, expression: effective.expression ?? null, state: 'running', createdAt: Date.now(), error: null, usage: null };
-                session.turns.push(turn); session.updatedAt = Date.now(); session.revision++;
-                await this.persist(session); // Durable admission precedes any provider request.
+                await this.commit(session, { turns: [...session.turns, turn], updatedAt: Date.now(), revision: session.revision + 1 });
                 if (this.closed) {
-                    turn.state = 'cancelled'; turn.error = { code: 'CANCELLED', message: PUBLIC_ERRORS.CANCELLED }; session.revision++;
-                    await this.persist(session);
+                    await this.commitTurn(session, body.requestId, 'cancelled', { code: 'CANCELLED', message: PUBLIC_ERRORS.CANCELLED });
                     return { accepted: true, duplicate: false, requestId: body.requestId };
                 }
                 const job = { abort: new AbortController(), lastRead: this.clock(), requestId: body.requestId };
@@ -224,16 +241,23 @@ export class ChatEngine {
             const session = this.owned(body.sessionId), job = this.jobs.get(session.id);
             if (!uuid(body.requestId)) fail('INVALID_ID', '请求标识无效。');
             if (!session.turns.some(t => t.requestId === body.requestId)) {
-                session.cancelledRequests ??= [];
-                if (!session.cancelledRequests.includes(body.requestId)) {
-                    if (session.cancelledRequests.length >= LIMITS.turns) fail('LIMIT', '取消记录已达上限，请新建对话。');
-                    session.cancelledRequests.push(body.requestId); await this.persist(session);
+                const cancelled = session.cancelledRequests ?? [];
+                if (!cancelled.includes(body.requestId)) {
+                    if (cancelled.length >= LIMITS.turns) fail('LIMIT', '取消记录已达上限，请新建对话。');
+                    await this.commit(session, { cancelledRequests: [...cancelled, body.requestId] });
                 }
             }
-            if (job && job.requestId === body.requestId) { job.abort.abort('cancel'); session.turns.at(-1).state = 'cancelling'; session.revision++; await this.persist(session); }
+            if (job && job.requestId === body.requestId) {
+                job.abort.abort('cancel');
+                await this.commitTurn(session, body.requestId, 'cancelling', null);
+            }
             return { stopped: !job || job.requestId === body.requestId };
         });
         fail('INVALID_ACTION', '不支持的聊天操作。');
+    }
+    commitTurn(session, requestId, state, error) {
+        return this.commit(session, { revision: session.revision + 1, updatedAt: Date.now(),
+            turns: session.turns.map(turn => turn.requestId === requestId ? { ...turn, state, error } : turn) });
     }
     async generate(session, turn, body, job) {
         let finish, finalState, finalError = null, lastSave = this.clock();
@@ -270,7 +294,7 @@ export class ChatEngine {
                         turn.usage = { inputTokens: chunk.usage.inputTokens, outputTokens: chunk.usage.outputTokens,
                             cacheReadTokens: chunk.usage.cacheReadTokens ?? null, cacheWriteTokens: chunk.usage.cacheWriteTokens ?? null };
                 } else if (!['reasoning-delta', 'block-start', 'block-end'].includes(chunk.type)) fail('STREAM_FORMAT', PUBLIC_ERRORS.STREAM_FORMAT);
-                if (this.clock() - lastSave > 1000) { await this.mutate(() => this.persist(session)); lastSave = this.clock(); }
+                if (this.clock() - lastSave > 1000) { await this.mutate(() => this.commit(session)); lastSave = this.clock(); }
             }
             if (job.abort.signal.aborted || finish === 'aborted') throw new ChatError('CANCELLED', PUBLIC_ERRORS.CANCELLED);
             if (finish === 'max-tokens' && !turn.reply.trim()) fail('OUTPUT_LIMIT', '模型达到输出长度上限且没有可见回复，请尝试适合短对话的模型。');
@@ -285,15 +309,11 @@ export class ChatEngine {
         } finally {
             clearTimeout(timer); clearInterval(lease);
             try {
-                await this.mutate(async () => {
-                    const snapshot = { ...session, revision: session.revision + 1, updatedAt: Date.now(),
-                        turns: session.turns.map(item => item === turn ? { ...turn, state: finalState, error: finalError } : item) };
-                    await this.persist(snapshot);
-                    turn.state = finalState; turn.error = finalError;
-                    session.revision = snapshot.revision; session.updatedAt = snapshot.updatedAt;
-                });
-            } catch { turn.state = 'failed'; turn.error = { code: 'STORAGE', message: PUBLIC_ERRORS.STORAGE }; }
-            this.jobs.delete(session.id);
+                await this.mutate(() => this.commitTurn(session, turn.requestId, finalState, finalError), { duringShutdown: true });
+            } catch (error) {
+                // Leave the durable in-progress state for restart recovery. Failed storage blocks all readers.
+                if (!this.storageFailed) throw error;
+            } finally { this.jobs.delete(session.id); }
         }
     }
     async close() {

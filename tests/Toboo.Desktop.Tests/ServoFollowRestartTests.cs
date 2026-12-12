@@ -69,6 +69,41 @@ public sealed class ServoFollowRestartTests
     }
 
     [Fact]
+    public async Task EndingSuspendedPreviewCannotReleaseSubsequentSweep()
+    {
+        var release = new TaskCompletionSource<ServoTool.Result>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken sweepToken = default;
+        var model = Model((arguments, token) =>
+        {
+            if (!arguments.Contains("pattern")) return Task.FromResult(Report(107, 53));
+            sweepToken = token;
+            return release.Task;
+        });
+        model.Ready = true;
+        await model.InspectCommand.ExecuteAsync(null);
+        Assert.True(model.ReserveFollow());
+        model.SuspendFollow("模拟输出故障");
+        await model.InspectCommand.ExecuteAsync(null);
+        model.Ready = true;
+        model.SweepReady = true;
+        var motion = model.PatternCommand.ExecuteAsync(null);
+        try
+        {
+            Assert.True(model.Busy);
+            await model.ReleaseFollowAsync(normalStop: false);
+            Assert.True(model.Busy);
+            Assert.True(model.CanStopSweep);
+            model.StopSweepCommand.Execute(null);
+            Assert.True(sweepToken.IsCancellationRequested);
+        }
+        finally
+        {
+            release.TrySetResult(Report(103, 68));
+            await motion;
+        }
+    }
+
+    [Fact]
     public async Task FailedReadAfterStopClearsConfirmation()
     {
         var report = Report(107, 53);
@@ -85,11 +120,13 @@ public sealed class ServoFollowRestartTests
     private static ServoViewModel Model(Func<IEnumerable<string>, CancellationToken, Task<ServoTool.Result>> run)
     {
         var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
-        File.WriteAllText(file, JsonSerializer.Serialize(new { Pan = 103, Tilt = 68, PanFloor = 30, PanCeiling = 175,
-            TiltFloor = 45, TiltCeiling = 90, TiltProfile = ServoViewModel.TiltProfileId, TiltConfirmed = true }));
-        var model = new ServoViewModel(run, file, () => ["COM6"]);
-        File.Delete(file);
-        return model;
+        try
+        {
+            File.WriteAllText(file, JsonSerializer.Serialize(new { Pan = 103, Tilt = 68, PanFloor = 30, PanCeiling = 175,
+                TiltFloor = 45, TiltCeiling = 90, TiltProfile = ServoViewModel.TiltProfileId, TiltConfirmed = true }));
+            return new ServoViewModel(run, file, () => ["COM6"]);
+        }
+        finally { File.Delete(file); }
     }
 
     private static ServoTool.Result Report(int pan, int tilt, string state = "DISARMED") => new(0,

@@ -21,14 +21,22 @@ internal static class TranscriptCorrection
             text = Regex.Replace(text, pattern, replacement, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         return text;
     }
+
+    // A small edit distance cannot distinguish a spelling fix from a changed instruction.
+    private static readonly (string Source, string Target)[] KnownCorrections =
+        [("心晴", "心情"), ("浪读", "朗读"), ("根随", "跟随"), ("跟水", "跟随"), ("唤新", "唤醒")];
+
     public static bool IsConservative(string original, string corrected)
     {
         if (string.IsNullOrWhiteSpace(corrected) || corrected.Length > 4000 ||
             corrected.Length > Math.Max(40, original.Length * 1.4) || corrected.Length < original.Length * 0.6) return false;
-        static string[] Tokens(string text, string pattern) => Regex.Matches(text.Normalize(NormalizationForm.FormKC), pattern)
-            .Select(m => m.Value).ToArray();
-        return Tokens(original, @"[+-]?\d+(?:\.\d+)?").SequenceEqual(Tokens(corrected, @"[+-]?\d+(?:\.\d+)?"))
-            && Tokens(original, "不要|不能|不准|没有|别|没|不|停止|取消|禁止")
-                .SequenceEqual(Tokens(corrected, "不要|不能|不准|没有|别|没|不|停止|取消|禁止"));
+        // Keep question marks, signs, decimal separators, times, units and word boundaries significant.
+        static string Compact(string text) => NormalizeTerms(text).TrimEnd('。', '!', '.')
+            .Replace("《", "").Replace("》", "");
+        var source = Compact(original);
+        var target = Compact(corrected);
+        if (target.Length == 0) return false;
+        if (source == target) return true;
+        return KnownCorrections.Any(pair => source.Replace(pair.Source, pair.Target, StringComparison.Ordinal) == target);
     }
 }

@@ -211,6 +211,19 @@ class ServoHomeTest(unittest.TestCase):
         self.assertEqual(link.commands, [("S2", "move", 84)])
         self.assertEqual(result["axes"]["S2"]["last_requested"], 84)
 
+    def test_pan_nudge_rechecks_both_ends_of_the_step_against_saved_bounds(self):
+        for pan, delta in ((85, -1), (95, 1), (84, 1), (96, -1)):
+            with self.subTest(pan=pan, delta=delta):
+                link = FakeLink(pan, 85)
+                with patch("single_servo.once") as request:
+                    with self.assertRaisesRegex(ValueError, "85–95"):
+                        nudge(link, delta, 45, left=85, right=95)
+                    request.assert_not_called()
+        link = FakeLink(94, 85)
+        with patch("single_servo.once", link.request_home):
+            result = nudge(link, 1, 45, left=85, right=95)
+        self.assertEqual(result["axes"]["S1"]["last_requested"], 95)
+
     def test_rectangle_route_matches_requested_order_and_rounded_center(self):
         center = rectangle_center(30, 175, 35, 65)
         self.assertEqual(center, (103, 50))

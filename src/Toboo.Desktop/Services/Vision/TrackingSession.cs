@@ -134,8 +134,9 @@ public static class TrackingSession
         settings.Validate();
         string? captureSummary = null;
         var clock = Stopwatch.StartNew();
-        var producer = Task.Run(() =>
+        var producer = CameraCaptureWorker.Start(options.CameraIndex, () =>
         {
+            if (stop.IsCancellationRequested) return;
             using var capture = new VideoCapture(options.CameraIndex, settings.Backend);
             if (!capture.IsOpened()) throw new IOException("无法打开摄像头。请关闭微软相机/会议软件，检查设备编号、采集后端和 Windows 桌面应用相机权限。");
             capture.Set(VideoCaptureProperties.FrameWidth, settings.Width);
@@ -152,6 +153,7 @@ public static class TrackingSession
                 try
                 {
                     if (!capture.Read(image) || image.Empty()) throw new IOException("摄像头未返回有效图像。");
+                    if (stop.IsCancellationRequested) return;
                     if (number == 0)
                         File.WriteAllText(Path.Combine(options.OutputDirectory, "capture-info.json"), JsonSerializer.Serialize(new
                         {
@@ -165,7 +167,7 @@ public static class TrackingSession
                 }
                 finally { image?.Dispose(); }
             }
-        }, CancellationToken.None);
+        });
         var lastArrival = clock.Elapsed;
         try
         {
@@ -190,12 +192,7 @@ public static class TrackingSession
         finally
         {
             stop.Cancel();
-            try { await producer.WaitAsync(TimeSpan.FromSeconds(3)); }
-            catch (TimeoutException)
-            {
-                // Keep the UI out of a second overlapping camera session until process restart.
-                throw new IOException("相机驱动仍阻塞读取，请重启应用后再连接相机。");
-            }
+            await CameraCaptureWorker.WaitForReleaseAsync(producer);
         }
         cancellation.ThrowIfCancellationRequested();
     }

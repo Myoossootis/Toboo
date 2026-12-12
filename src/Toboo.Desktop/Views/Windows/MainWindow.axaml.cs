@@ -76,14 +76,16 @@ public sealed partial class MainWindow : Window
         base.OnClosing(args);
         if (closing) return;
         if (closeInProgress || ViewModel.Servo.Busy && !ViewModel.IsFollowing) { args.Cancel = true; return; }
+        var visionShutdown = ViewModel.StopAsync();
+        var calibrationShutdown = SpatialView.IsBusy ? SpatialView.StopAsync() : Task.CompletedTask;
         var wakeShutdown = Shell.Voice.CloseWakeAsync();
         Shell.Voice.Stop();
-        if (!wakeShutdown.IsCompleted || ViewModel.IsRunning || SpatialView.IsBusy || Shell.Chat.RemoteRunning || Shell.Chat.HasPending || Shell.Chat.IsBusy)
+        if (!visionShutdown.IsCompleted || !calibrationShutdown.IsCompleted || !wakeShutdown.IsCompleted ||
+            Shell.Chat.RemoteRunning || Shell.Chat.HasPending || Shell.Chat.IsBusy)
         {
             closeInProgress = true; args.Cancel = true; IsEnabled = false;
-            await wakeShutdown;
-            await SpatialView.StopAsync();
-            await ViewModel.StopAsync();
+            if (advancedWindow is not null) advancedWindow.IsEnabled = false;
+            await Task.WhenAll(visionShutdown, calibrationShutdown, wakeShutdown);
             await Shell.Chat.ShutdownAsync();
             closing = true; Close();
         }

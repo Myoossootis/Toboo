@@ -57,6 +57,7 @@ public sealed class MicrophoneTests
         internal bool SkipFrame;
         internal bool TruncatedHello;
         internal bool HoldHello;
+        internal string? StopFault;
         internal uint SessionFrames = uint.MaxValue;
         internal ConcurrentQueue<string> Written = new();
         public int ReadByte()
@@ -103,7 +104,18 @@ public sealed class MicrophoneTests
             }
             else if (line.StartsWith("MIC_STOP,"))
             {
-                lock (sync) { if (!running) return; running = false; Enqueue(Frame(session, sequence++, 2, [])); }
+                lock (sync)
+                {
+                    if (!running) return;
+                    running = false;
+                    if (StopFault == "missing") return;
+                    if (StopFault == "gap") sequence++;
+                    Enqueue(Frame(session, sequence++, 1, [1, 0]));
+                    if (StopFault == "end-gap") sequence++;
+                    var end = Frame(session, sequence++, StopFault == "error" ? (byte)3 : (byte)2, []);
+                    if (StopFault == "crc") end[^1] ^= 1;
+                    Enqueue(end);
+                }
             }
         }
         public void Dispose() { lock (sync) { disposed = true; running = false; } }
@@ -241,6 +253,48 @@ public sealed class MicrophoneTests
         Assert.False(result.IsCompleted);
         decode.SetResult("测试收音完成");
         Assert.Equal("测试收音完成", await result.WaitAsync(deadline.Token));
+    }
+
+    [Theory]
+    [InlineData("error")]
+    [InlineData("end-gap")]
+    [InlineData("gap")]
+    [InlineData("crc")]
+    [InlineData("missing")]
+    public async Task ModuleRejectsTranscriptWhenStopDoesNotConfirmCompleteAudio(string fault)
+    {
+        var device = new Device { StopFault = fault };
+        using var bus = new SharedEsp32(device);
+        var mic = new I2sMicrophone(_ => bus);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = StreamingSpeechInput.RunAsync((samples, token) => mic.StreamAsync("fake", samples, token),
+            async (started, token, audio) =>
+            {
+                started();
+                await ready.Task.WaitAsync(token);
+                StreamingSpeechInput.EndCapture(audio);
+                return "不可发送";
+            }, () => ready.TrySetResult(), deadline.Token);
+
+        await Assert.ThrowsAsync<IOException>(() => result);
+        if (fault is "missing" or "crc") Assert.Throws<ObjectDisposedException>(() => bus.WriteLine("STATUS"));
+        else
+        {
+            device.StopFault = null;
+            var manual = await mic.RecordAsync("fake", mic.Finish, _ => { }, deadline.Token);
+            Assert.NotEmpty(manual);
+        }
+    }
+
+    [Fact]
+    public async Task ExplicitCancellationDiscardsResultsEvenWhenModuleReportsAnErrorAtStop()
+    {
+        using var bus = new SharedEsp32(new Device { StopFault = "error" });
+        using var cancel = new CancellationTokenSource();
+        var wake = new ModuleWakeSpeech(new I2sMicrophone(_ => bus), new BlockingRecognizer());
+        var wait = wake.WaitForWakeAsync("fake", cancel.Cancel, cancel.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait.WaitAsync(TimeSpan.FromSeconds(4)));
     }
 
     private sealed class BlockingRecognizer : IVoiceWakeService

@@ -178,15 +178,36 @@ public sealed class PreparationWorkflowTests
             Assert.False(shell.CanFollow);
             servo.PanMotionBlocked = false;
             model.SourceIndex = 2;
+            model.TargetIndex = 0;
+            model.AlgorithmIndex = 1;
             model.IsRunning = true; // Recorded-video fixture must not become live actuator input.
             Assert.False(shell.CanFollow);
             Assert.Contains("停止当前实验", shell.PreparationHint);
+            var notice = await shell.HandleVoiceCommandAsync("打开摄像机跟随", default);
+            Assert.Contains("停止当前实验", notice);
+            Assert.Equal((2, 0, 1), (model.SourceIndex, model.TargetIndex, model.AlgorithmIndex));
+            Assert.Equal(1, starts);
             model.IsRunning = false;
             Assert.True(shell.CanFollow);
             shell.StartFollowCommand.Execute(null);
             Assert.Equal(2, starts);
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public async Task StopDuringPreviewReleaseCancelsAnOtherwiseReadyFollow()
+    {
+        using var stop = new CancellationTokenSource();
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starts = 0;
+        var transition = PreviewFollowTransition.RunAsync(() => released.Task, () => true,
+            () => { starts++; return Task.CompletedTask; }, stop.Token);
+        stop.Cancel();
+        Assert.False(transition.IsCompleted);
+        released.SetResult();
+        await transition;
+        Assert.Equal(0, starts);
     }
 
     [Fact]

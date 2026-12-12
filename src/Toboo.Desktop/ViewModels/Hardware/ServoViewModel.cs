@@ -19,6 +19,8 @@ public sealed partial class ServoViewModel : ObservableObject
     private readonly Func<string[]> getPorts;
     private bool readyFirmware;
     private bool followFirmware;
+    private bool followReserved;
+    private bool panCalibrationSaved;
     private int firmwareTiltMin = 35, firmwareTiltMax = 90, pairedTiltMin = 35, pairedTiltMax = 65;
     private CancellationTokenSource? sweepCancellation;
     private int? panLast, tiltLast;
@@ -44,7 +46,8 @@ public sealed partial class ServoViewModel : ObservableObject
     public bool CanControl => readyFirmware && Ready && !Busy;
     public bool FirmwareReady => readyFirmware;
     public bool CanRefreshPorts => !Busy;
-    public bool CanCalibratedMotion => !PanMotionBlocked && !TiltMotionBlocked && CanControl && TiltCalibrationSaved && !TiltCalibrating &&
+    public bool HasSavedBounds => panCalibrationSaved && TiltCalibrationSaved && !TiltCalibrating;
+    public bool CanCalibratedMotion => !PanMotionBlocked && !TiltMotionBlocked && CanControl && HasSavedBounds &&
         TiltFloor >= pairedTiltMin && TiltCeiling <= pairedTiltMax && CenterPan >= PanMin && CenterPan <= PanMax;
     public bool CanFollow => CanCalibratedMotion && followFirmware &&
         panLast >= PanMin && panLast <= PanMax && tiltLast >= TiltFloor && tiltLast <= TiltCeiling;
@@ -53,6 +56,7 @@ public sealed partial class ServoViewModel : ObservableObject
     internal bool ReserveFollow()
     {
         if (!CanFollow || !TryCalibration(out _)) return false;
+        followReserved = true;
         Busy = true;
         Status = "人脸跟随占用串口；停止跟随后才能回位或微调。";
         return true;
@@ -60,11 +64,14 @@ public sealed partial class ServoViewModel : ObservableObject
 
     internal async Task ReleaseFollowAsync(bool normalStop)
     {
+        // A suspended follow may leave a preview running while a new manual command owns the port.
+        if (!followReserved) return;
         if (!normalStop)
         {
             SuspendFollow("跟随输出已停发。请重新读状态并确认供电；停止不会切断 5V。");
             return;
         }
+        followReserved = false;
         readyFirmware = followFirmware = false;
         panLast = tiltLast = null;
         // Preserve the user's unchanged supply confirmation after a normal stop,
@@ -76,23 +83,29 @@ public sealed partial class ServoViewModel : ObservableObject
 
     internal void SuspendFollow(string message)
     {
+        if (!followReserved) return;
+        followReserved = false;
         readyFirmware = followFirmware = false;
         panLast = tiltLast = null;
         Ready = false; Busy = false;
         Status = message;
         RefreshControls();
     }
-    public bool CanStopSweep => Busy && sweepCancellation is { IsCancellationRequested: false };
-    public bool CanPanDown => !PanMotionBlocked && CanControl && panLast > PanMin;
-    public bool CanPanUp => !PanMotionBlocked && CanControl && panLast < PanMax;
-    public bool CanTiltDown => !TiltMotionBlocked && CanControl && tiltLast > (TiltCalibrating ? firmwareTiltMin : TiltFloor);
-    public bool CanTiltUp => !TiltMotionBlocked && CanControl && tiltLast < (TiltCalibrating ? firmwareTiltMax : TiltCeiling);
+    public bool CanStopSweep => sweepCancellation is { IsCancellationRequested: false };
+    private bool CanNudgePan => !PanMotionBlocked && CanControl && panCalibrationSaved && panLast >= PanMin && panLast <= PanMax;
+    private bool CanNudgeTilt => !TiltMotionBlocked && CanControl &&
+        (TiltCalibrating || TiltCalibrationSaved && tiltLast >= TiltFloor && tiltLast <= TiltCeiling);
+    public bool CanPanDown => CanNudgePan && panLast > PanMin;
+    public bool CanPanUp => CanNudgePan && panLast < PanMax;
+    public bool CanTiltDown => CanNudgeTilt && tiltLast > (TiltCalibrating ? firmwareTiltMin : TiltFloor);
+    public bool CanTiltUp => CanNudgeTilt && tiltLast < (TiltCalibrating ? firmwareTiltMax : TiltCeiling);
     public bool ShowTiltReference => TiltCalibrating && TiltFloor <= 45 && TiltCeiling >= 45;
     public bool CanInitializeTilt => !TiltMotionBlocked && CanControl && ShowTiltReference;
     public bool CanCaptureTilt => !TiltMotionBlocked && !Busy && tiltLast.HasValue;
     public string TiltCalibrationHint => TiltMotionBlocked ? TiltBlockReason : TiltCalibrating
         ? !readyFirmware ? "新 S2 待校准 · 先读状态。45°–90°已试转，机械边界待确认。"
             : $"新 S2 校准中 · 每次 1°，请求范围 {firmwareTiltMin}–{firmwareTiltMax}°。45°–90°已试转；机械极限待确认。"
+        : !TiltCalibrationSaved ? "请核对并保存 S2 边界，或选择重新校准。"
         : "S2 新边界已保存；中心取新边界中点。";
     public string LastRequests => $"末次指令 · S1 {AngleLabel(panLast)} / S2 {AngleLabel(tiltLast)}";
     public int CenterPan => savedPanCenter ?? (PanMin + PanMax + 1) / 2;
@@ -102,7 +115,7 @@ public sealed partial class ServoViewModel : ObservableObject
     public string FollowReadiness => PanMotionBlocked || TiltMotionBlocked ? MotionBlockReason : !readyFirmware ? "先读状态。"
         : !Ready ? "请确认 5V 已接、机构可动。"
         : Busy ? "串口正在使用中。"
-        : !TiltCalibrationSaved || TiltCalibrating ? "先保存新 S2 的工作边界。"
+        : !HasSavedBounds ? "请核对并保存两轴工作边界。"
         : !followFirmware ? "当前固件不支持人脸跟随，请更新 ESP32 云台固件。"
         : TiltFloor < pairedTiltMin || TiltCeiling > pairedTiltMax ? "当前固件不支持已保存的 S2 工作范围，请更新 ESP32 云台固件。"
         : !panLast.HasValue || !tiltLast.HasValue ? "先点「回到中心」，建立两轴请求参考。"
@@ -128,9 +141,12 @@ public sealed partial class ServoViewModel : ObservableObject
             if (saved is null) throw new InvalidDataException("校准配置为空。");
             PanMotionBlocked = saved.PanMotionBlocked;
             TiltMotionBlocked = saved.TiltMotionBlocked;
+            if (saved.PanFloor < PanLowerLimit || saved.PanCeiling > PanUpperLimit || saved.PanFloor >= saved.PanCeiling ||
+                saved.PanCenter < saved.PanFloor || saved.PanCenter > saved.PanCeiling)
+                throw new InvalidDataException("S1 边界或中心无效。");
             savedPanCenter = saved.PanCenter;
-            if (saved.PanFloor >= PanLowerLimit && saved.PanCeiling <= PanUpperLimit && saved.PanFloor < saved.PanCeiling)
-            { PanMin = saved.PanFloor; PanMax = saved.PanCeiling; }
+            PanMin = saved.PanFloor; PanMax = saved.PanCeiling;
+            panCalibrationSaved = saved.PanConfirmed;
             if (saved.TiltProfile != TiltProfileId)
             { Status = "旧 S2 校准已作废。请为新舵机逐度测边界，再保存。"; return; }
             if (saved.TiltFloor < TiltMin || saved.TiltCeiling > TiltMax || saved.TiltFloor >= saved.TiltCeiling)
@@ -141,7 +157,10 @@ public sealed partial class ServoViewModel : ObservableObject
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
-            Status = "无法读取上次的校准，已显示默认值。";
+            panCalibrationSaved = false;
+            TiltCalibrationSaved = false;
+            TiltCalibrating = false;
+            Status = "上次的校准无效。请核对并保存工作边界，或重新校准。";
         }
     }
 
@@ -159,8 +178,15 @@ public sealed partial class ServoViewModel : ObservableObject
     partial void OnTiltCeilingChanged(int value) { TiltCalibrationSaved = false; SweepReady = false; RefreshControls(); }
     partial void OnTiltCalibratingChanged(bool value) => RefreshControls();
     partial void OnTiltCalibrationSavedChanged(bool value) => RefreshControls();
-    partial void OnPanMinChanged(int value) => RefreshControls();
-    partial void OnPanMaxChanged(int value) => RefreshControls();
+    partial void OnPanMinChanged(int value) => InvalidatePanBounds();
+    partial void OnPanMaxChanged(int value) => InvalidatePanBounds();
+
+    private void InvalidatePanBounds()
+    {
+        panCalibrationSaved = false;
+        SweepReady = false;
+        RefreshControls();
+    }
     partial void OnPanMotionBlockedChanged(bool value) { SweepReady = false; RefreshControls(); }
     partial void OnTiltMotionBlockedChanged(bool value)
     {
@@ -222,7 +248,7 @@ public sealed partial class ServoViewModel : ObservableObject
         if (!TryCalibration(out var calibration)) return;
         try
         {
-            WriteCalibration(calibration with { TiltConfirmed = false });
+            WriteCalibration(calibration with { TiltConfirmed = false, PanConfirmed = panCalibrationSaved });
             Status = "只重设 S2，S1 保留。逐度试探并记录新边界；保存前不启动跟随或整条扫动。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -280,7 +306,9 @@ public sealed partial class ServoViewModel : ObservableObject
         try
         {
             WriteCalibration(calibration);
+            panCalibrationSaved = true;
             TiltCalibrationSaved = true; TiltCalibrating = false;
+            RefreshControls();
             Status = $"已保存边界。{CenterLabel}";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -313,6 +341,7 @@ public sealed partial class ServoViewModel : ObservableObject
 
     private Task NudgeAsync(string axis, int delta, bool enabled) => enabled
         ? SendAsync("nudge", ["--axis", axis, "--delta", Number(delta),
+            "--left", Number(PanMin), "--right", Number(PanMax),
             "--tilt-floor", Number(TiltCalibrating ? firmwareTiltMin : TiltFloor),
             "--tilt-ceiling", Number(TiltCalibrating ? firmwareTiltMax : TiltCeiling), "--execute"],
             $"{axis} 微调指令已完成。")
@@ -353,7 +382,8 @@ public sealed partial class ServoViewModel : ObservableObject
             {
                 PanMotionBlocked = true;
                 if (lockedAll) TiltMotionBlocked = true;
-                if (TryCalibration(out var lockedCalibration)) WriteCalibration(lockedCalibration with { TiltConfirmed = TiltCalibrationSaved });
+                if (TryCalibration(out var lockedCalibration)) WriteCalibration(lockedCalibration with
+                    { TiltConfirmed = TiltCalibrationSaved, PanConfirmed = panCalibrationSaved });
             }
             var axes = root.GetProperty("axes");
             panLast = ReadLast(axes, "S1");
@@ -400,6 +430,7 @@ public sealed partial class ServoViewModel : ObservableObject
 
     private void RefreshControls()
     {
+        OnPropertyChanged(nameof(HasSavedBounds));
         OnPropertyChanged(nameof(FirmwareReady));
         OnPropertyChanged(nameof(CanRefreshPorts));
         RefreshPortsCommand.NotifyCanExecuteChanged();
@@ -428,7 +459,7 @@ public sealed partial class ServoViewModel : ObservableObject
         axes.TryGetProperty(axis, out var position) && position.GetProperty("last_requested").GetInt32() is var last && last >= 0 ? last : null;
     private static string Number(int value) => value.ToString(CultureInfo.InvariantCulture);
     private static string AngleLabel(int? value) => value is { } angle ? $"{angle}°" : "—";
-    private sealed record Calibration(int Pan, int Tilt, int TiltFloor, int PanFloor = 80, int PanCeiling = 100,
-        int TiltCeiling = 65, string TiltProfile = "", bool TiltConfirmed = false, bool PanMotionBlocked = false, bool TiltMotionBlocked = false,
-        int? PanCenter = null);
+    private sealed record Calibration(int Pan, int Tilt, int TiltFloor = -1, int PanFloor = -1, int PanCeiling = -1,
+        int TiltCeiling = -1, string TiltProfile = "", bool TiltConfirmed = false, bool PanMotionBlocked = false, bool TiltMotionBlocked = false,
+        int? PanCenter = null, bool PanConfirmed = true);
 }

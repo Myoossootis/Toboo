@@ -3,7 +3,9 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 
 namespace Toboo.Desktop.Services;
 
@@ -15,6 +17,8 @@ internal interface IDeepSeekSpeech
 
 internal sealed class DeepSeekSpeechClient : IDeepSeekSpeech, IDisposable
 {
+    // The inner JSON is model input. Keep Chinese readable after the API decodes the outer request.
+    private static readonly JsonSerializerOptions TranscriptJson = new() { Encoder = JavaScriptEncoder.Create(UnicodeRanges.All) };
     private readonly HttpClient http;
     public DeepSeekSpeechClient(HttpMessageHandler? handler = null) => http = new(handler ?? new HttpClientHandler { AllowAutoRedirect = false })
         { Timeout = Timeout.InfiniteTimeSpan };
@@ -53,7 +57,7 @@ internal sealed class DeepSeekSpeechClient : IDeepSeekSpeech, IDisposable
                     术语参考：toboo、DeepSeek、摄像头、云台、ArUco、ESP32、ICS43432、LCD、SG90。
                     只输出 JSON 对象，例如 {"text":"请朗读《水调歌头》。"}。
                     """ },
-                new { role = "user", content = JsonSerializer.Serialize(new { transcript = text }) }
+                new { role = "user", content = JsonSerializer.Serialize(new { transcript = text }, TranscriptJson) }
             }
         });
         using var result = await SendAsync(request, TimeSpan.FromSeconds(20), cancellation);

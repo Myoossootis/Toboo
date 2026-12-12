@@ -17,30 +17,33 @@ internal static class MappingCameraSession
     {
         settings.Validate();
         using var closing = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var token = closing.Token;
         using var buffer = new LatestFrameBuffer();
         using var depthBuffer = new LatestFrameBuffer();
         var depth = presentDepth is null ? Task.CompletedTask : Task.Run(() =>
-            DepthPreviewWorker.RunAsync(depthBuffer, presentDepth, depthFailed ?? (_ => { }), closing.Token));
-        var producer = Task.Run(() =>
+            DepthPreviewWorker.RunAsync(depthBuffer, presentDepth, depthFailed ?? (_ => { }), token));
+        var producer = CameraCaptureWorker.Start(device, () =>
         {
+            if (token.IsCancellationRequested) return;
             using var camera = new VideoCapture(device, settings.Backend);
             if (!camera.IsOpened()) throw new IOException("无法打开摄像头。请检查连接、权限和其他占用相机的程序。");
             camera.Set(VideoCaptureProperties.FrameWidth, settings.Width);
             camera.Set(VideoCaptureProperties.FrameHeight, settings.Height);
             camera.Set(VideoCaptureProperties.Fps, settings.Fps);
             long number = 0;
-            while (!closing.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
                 Mat? image = new();
                 try
                 {
                     if (!camera.Read(image) || image.Empty()) throw new IOException("摄像头没有返回图像。");
+                    if (token.IsCancellationRequested) return;
                     buffer.Publish(new(number++, Stopwatch.GetElapsedTime(origin), image));
                     image = null;
                 }
                 finally { image?.Dispose(); }
             }
-        }, CancellationToken.None);
+        });
         var lastFrame = Stopwatch.GetElapsedTime(origin);
         try
         {
@@ -85,7 +88,7 @@ internal static class MappingCameraSession
         finally
         {
             closing.Cancel();
-            await Task.WhenAll(producer, depth);
+            await CameraCaptureWorker.WaitForReleaseAsync(Task.WhenAll(producer, depth));
         }
     }
 }

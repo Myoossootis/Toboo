@@ -2,9 +2,9 @@
 
 Windows 桌面陪伴机器人原型：在一个界面中完成 AI 对话、摄像头预览、面部表情线索分析和设备管理。
 
-**[下载最新 Windows x64 版本](https://github.com/Myoossootis/Toboo/releases/latest)** · [开始使用](docs/getting-started.md) · [开发说明](docs/development.md) · [架构](docs/architecture.md) · [边界检查与保护](docs/safety.md)
+**[下载最新 Windows x64 版本](https://github.com/Myoossootis/Toboo/releases/latest)** · [开始使用](docs/getting-started.md) · [更新日志](CHANGELOG.md) · [开发说明](docs/development.md) · [架构](docs/architecture.md) · [边界检查与保护](docs/safety.md)
 
-[v0.3.4 更新说明](docs/releases/v0.3.4.md)：补强跟随目标的新鲜度检查与工作边界快照，新增[边界检查与保护说明](docs/safety.md)，支持从 v0.3.3 增量覆盖更新。包含此前的表情倾向、DeepSeek ASR 与文字纠错。
+[2026-12-13 源码更新](CHANGELOG.md#2026-12-13)修复了语音指令误触发、DeepSeek 纠错和 Harness 消息确认问题。版本说明见 [v0.3.5](docs/releases/v0.3.5.md) 和 [v0.3.4](docs/releases/v0.3.4.md)。
 
 ## 启动
 
@@ -31,7 +31,7 @@ Windows 桌面陪伴机器人原型：在一个界面中完成 AI 对话、摄�
 | 硬件原型 | 独立 ESP32 舵机固件、UNO 传感器遥测和可复现的合成数据回放；便携版自带串口运行环境，接线和参数需按设备核对 |
 | 表情屏 | [Uno + I²C LCD1602](docs/lcd.md) 独立播放待机眨眼、思考、回应和笑脸动画，接收 toboo 的对话与视觉状态 |
 | 视觉标定与空间感知 | 左侧独立入口提供[照片与 USB 摄像头空间预览](docs/aruco-sonar-map.md)，本机 MiDaS 相对深度、可旋转彩色点云，以及固定 ArUco 定位后的轨迹、Uno 超声波回波和近障提示 |
-| 语音 | 电脑麦克风使用 Windows 中文识别，ICS43432 可选本地 Whisper 或 DeepSeek ASR；支持原文与纠错对照，默认先核对文字，预置本地命令「打开摄像机跟随」 |
+| [语音](docs/microphone.md) | 电脑和 ICS43432 麦克风支持本地识别与连续对话。连续语音可单独开启 DeepSeek 文字纠错，按住说话时 ICS43432 还可选 DeepSeek ASR，默认先核对文字 |
 | ICS43432 | [ESP32-S3 I²S 采音](docs/microphone.md)，与云台共享串口；本地识别离线运行，云端识别需在软件内配置自己的 API Key，需要合并固件及实物接线 |
 
 面部表情分类描述可见线索，不能判断人的真实心理情绪。图像分析在本地运行；使用 AI 对话时，对话文本会交给 Harness 配置的模型服务。选择 DeepSeek ASR 时录音上传至其服务，启用云端纠错时转写文字也会上传；本地识别不上传录音。相机画面不会通过聊天桥自动上传，表情结果也不会自动控制执行器。

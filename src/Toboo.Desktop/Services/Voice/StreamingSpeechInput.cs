@@ -62,6 +62,9 @@ internal static class StreamingSpeechInput
             finally
             {
                 if (recognition is not null) await ((Task)recognition).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // An explicit user cancellation discards the result even if draining the
+                // microphone also failed. A normal end of speech must propagate that failure.
+                cancellation.ThrowIfCancellationRequested();
             }
         }
     }

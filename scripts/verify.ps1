@@ -26,6 +26,20 @@ try {
     Invoke-DotNet -Arguments @($applicationPath, 'marker', '--out', 'artifacts/verification/marker-7.png')
     Invoke-DotNet -Arguments @($applicationPath, 'image', '--input', 'artifacts/verification/marker-7.png', '--out', 'artifacts/verification/image')
     Invoke-DotNet -Arguments @($applicationPath, 'sensors', 'demo', '--out', 'artifacts/verification/sensors-demo')
+    $demoDirectory = 'artifacts/verification/sensors-demo'
+    foreach ($file in 'events.jsonl', 'fusion.jsonl', 'run.json') {
+        $inputPath = Join-Path $demoDirectory $file
+        $before = (Get-FileHash -LiteralPath $inputPath).Hash
+        $message = & {
+            $ErrorActionPreference = 'Continue' # This invocation must exit with an error on stderr.
+            & dotnet $applicationPath sensors replay --input $inputPath --out $demoDirectory 2>&1
+        }
+        if ($LASTEXITCODE -ne 1 -or "$message" -notmatch 'Input cannot be overwritten' -or
+            (Get-FileHash -LiteralPath $inputPath).Hash -ne $before) {
+            throw "Sensor replay did not protect $file from being overwritten."
+        }
+    }
+    Write-Host 'PASS: replay rejects all three input/output path collisions.'
     Invoke-DotNet -Arguments @($applicationPath, 'sensors', 'replay', '--input', 'artifacts/verification/sensors-demo/events.jsonl', '--out', 'artifacts/verification/sensors-replay')
     $sensorMetadata = Get-Content artifacts/verification/sensors-demo/run.json -Raw | ConvertFrom-Json
     foreach ($state in @('WaitingForSensors', 'Companion', 'PostureProtection', 'DistanceProtection', 'AwaitingResume', 'Resting')) {

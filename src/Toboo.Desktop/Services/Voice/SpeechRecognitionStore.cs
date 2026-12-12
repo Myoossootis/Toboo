@@ -22,10 +22,10 @@ internal sealed class SpeechRecognitionStore
         {
             if (!File.Exists(this.path)) return;
             if (new FileInfo(this.path).Length > 16384) throw new InvalidDataException("语音设置文件过大。");
-            Current = JsonSerializer.Deserialize<SpeechRecognitionOptions>(File.ReadAllText(this.path)) ?? new();
+            Current = JsonSerializer.Deserialize<SpeechRecognitionOptions>(File.ReadAllText(this.path)) ?? throw new InvalidDataException("语音设置为空。");
             if (Current.Engine is < 0 or > 1 || Current.Source is < 0 or > 1) throw new InvalidDataException("语音识别引擎设置无效。");
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
         { Current = new(); LoadError = "语音设置无法读取，已暂用本地识别；重新保存时会备份旧文件。"; }
     }
     public string? ReadKey()
